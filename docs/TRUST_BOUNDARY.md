@@ -121,6 +121,28 @@ UTF-8），因此同一条消息在任何语言/库下签名一致。
 两者 join 起来的角色——这与题目赋予发放处的信任一致。发放处**不**把身份表下发
 给 Verifier/柜端/付款端。
 
+### 2.5 互换服务（Exchange，本次新增）——只认周凭据伪名与实物编号
+
+详见 [`EXCHANGE.md`](EXCHANGE.md)。互换服务是学校运营的协调方，自带 Ed25519 密钥与
+独立状态目录 `exchange/`（`exchange_state.json / requests.json / events.jsonl / key.json`）：
+
+- **它能看到**：学生出示的本周匿名凭据经发放处公钥验签后的 `week/tag/cred_id`；
+  校方目录 `instrument_id↔category`；意向（出价实物、愿换品类、登记序号）；
+  环方案与成员的 `tag/实物编号/品类/确认状态`；请求号幂等记录（只存内容哈希与响应）。
+  它**不持有 `student_id`、押金、支付令牌**，也不导入 Payment/Issuer 身份表；
+  报名时通过 `Issuer.get_record(tag)` 只读匿名借还台账来核对“已领未还”事实。
+- **学生端可见的是逐人投影**：`my_view/get_plan/confirm_plan` 的响应只含本人的
+  `give/receive`（实物编号+品类）、环大小与确认进度；他人 `tag/intent_id`、
+  凭据与签名不出现在投影中（有自动化断言）。完整环视图只出现在校方 `match/admin_snapshot`。
+- **柜端归还边界不变并略有扩展**：仅对 `enable_exchange` 开启的柜，`Locker.return_item`
+  把来件实物编号交给互换服务核对“当前应还实物”；RETURN 事件/回执在白名单内新增
+  `original_instrument_id/swap_deal_id`，原始 BORROW 记录不动。柜端仍只看到 tag 与
+  白名单字段；付款端仍只凭本人令牌+柜签名回执退款，与互换模块零 import。
+- 可执行巡检 `inspect_boundary(world)` 新增两项：扫描 `exchange/` 全部文件不含
+  `stu-/student_id/deposit/payment_token`；校验互换事件日志均为其密钥签名的
+  `exchange_event`。`tests/test_exchange.py::TestExchangeBoundaryAndAudit` 与
+  `run_exchange_demo.py` 第 8 节持续执行。
+
 ## 3. 数据流与边界穿越
 
 ```

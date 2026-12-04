@@ -49,6 +49,33 @@ RECEIPT_REPLAY = "RECEIPT_REPLAY"
 LINK_DOWN = "LINK_DOWN"
 NO_AVAILABLE_INSTRUMENT = "NO_AVAILABLE_INSTRUMENT"
 
+# ---- Exchange (互换) subsystem reason codes ----
+EXCHANGE_UNKNOWN_OP = "UNKNOWN_OP"
+BATCH_EMPTY = "BATCH_EMPTY"
+BATCH_TOO_LARGE = "BATCH_TOO_LARGE"
+UNKNOWN_INTENT = "UNKNOWN_INTENT"
+UNKNOWN_PLAN = "UNKNOWN_PLAN"
+UNKNOWN_CATEGORY = "UNKNOWN_CATEGORY"
+UNKNOWN_ITEM = "UNKNOWN_ITEM"
+INTENT_EXISTS = "INTENT_EXISTS"
+INTENT_NOT_ACTIVE = "INTENT_NOT_ACTIVE"
+INTENT_HAS_PENDING_PLAN = "INTENT_HAS_PENDING_PLAN"
+INTENT_WEEK_MISMATCH = "INTENT_WEEK_MISMATCH"
+INTENT_ITEM_NOT_HELD = "INTENT_ITEM_NOT_HELD"
+ITEM_NOT_REGISTERED = "ITEM_NOT_REGISTERED"
+ITEM_NOT_BORROWED = "ITEM_NOT_BORROWED"
+ITEM_ALREADY_OFFERED = "ITEM_ALREADY_OFFERED"
+CATALOG_CONFLICT = "CATALOG_CONFLICT"
+PLAN_NOT_PENDING = "PLAN_NOT_PENDING"
+PLAN_INVALIDATED = "PLAN_INVALIDATED"
+PLAN_ALREADY_SETTLED = "PLAN_ALREADY_SETTLED"
+ALREADY_CONFIRMED = "ALREADY_CONFIRMED"
+NOT_A_PARTICIPANT = "NOT_A_PARTICIPANT"
+REQUEST_ID_CONFLICT = "REQUEST_ID_CONFLICT"
+MISSING_ITEM_ID = "MISSING_ITEM_ID"
+WRONG_RETURN_ITEM = "WRONG_RETURN_ITEM"
+EXCHANGE_NOT_ENABLED = "EXCHANGE_NOT_ENABLED"
+
 
 def new_id(prefix: str, random_bytes: int = 16) -> str:
     """Return ``prefix`` + cryptographically random hex."""
@@ -153,13 +180,16 @@ def return_receipt_body(receipt_id: str, locker_id: str, week: int, tag: str,
 
 # The exact field set a locker WAL / receipt is allowed to contain.  Used by
 # the trust-boundary tests to prove no identity/deposit fields ever leak to
-# the cabinet side.
+# the cabinet side.  The two exchange-era keys record the physical item that
+# was actually handed back after a swap and the original pickup item, so the
+# original borrow record stays intact.
 LOCKER_EVENT_ALLOWED_KEYS = {
     "kind", "v", "event_id", "type", "locker_id", "week", "tag", "ts",
     "claim_id", "cred_id", "instrument_id", "slot_id", "borrow_locker", "sig",
+    "original_instrument_id", "swap_deal_id",
 }
 RECEIPT_ALLOWED_KEYS = {
     "kind", "v", "receipt_id", "locker_id", "week", "tag", "event_id",
-    "instrument_id", "ts", "sig",
+    "instrument_id", "ts", "sig", "original_instrument_id", "swap_deal_id",
 }
 VERIFIER_STORE_FORBIDDEN_SUBSTRINGS = ("stu-", "student_id", "deposit", "payment_token")

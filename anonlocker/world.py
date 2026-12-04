@@ -10,6 +10,7 @@ from typing import Dict, Optional
 from . import protocol as p
 from .clock import Clock
 from .ed25519 import KeyPair
+from .exchange import ExchangeService
 from .issuer import Issuer
 from .locker import Locker
 from .network import SimLink
@@ -28,6 +29,7 @@ class World:
     issuer: Issuer
     verifier: Verifier
     lockers: Dict[str, Locker]
+    exchange: ExchangeService
     links: Dict[str, SimLink] = field(default_factory=dict)
 
     def locker_dir(self, locker_id: str) -> Path:
@@ -45,7 +47,32 @@ class World:
             link=self.links.get(locker_id),
         )
         self.lockers[locker_id] = new_locker
+        # Re-attach the exchange supervision hook to the restarted cabinet.
+        new_locker.exchange = self.exchange
         return new_locker
+
+    def restart_exchange(self) -> ExchangeService:
+        """Simulate an exchange-service restart: reload all state from disk."""
+        new_exchange = ExchangeService.restart(
+            self.exchange.dir, self.issuer_key.public_hex,
+            self.clock, issuer=self.issuer,
+        )
+        self.exchange = new_exchange
+        for locker in self.all_lockers():
+            locker.exchange = new_exchange
+        return new_exchange
+
+    def enable_exchange(self, locker_ids: Optional[list[str]] = None) -> ExchangeService:
+        """Turn on the exchange return-item check at the given libraries.
+
+        The exchange service itself is always assembled; until a library is
+        enabled its return flow keeps the legacy behaviour exactly.
+        """
+        ids = list(locker_ids or p.LOCKER_IDS)
+        for locker_id in ids:
+            self.lockers[locker_id].exchange = self.exchange
+            self.exchange.set_library_enabled(locker_id, True)
+        return self.exchange
 
     def all_lockers(self):
         return [self.lockers[p.LOCKER_A], self.lockers[p.LOCKER_B]]
@@ -80,6 +107,12 @@ def build_world(root: Optional[str | Path] = None, week: int = 1) -> World:
                         verifier_key, locker_pubkeys, clock)
     issuer.attach_verifier(verifier)
 
+    exchange_key = KeyPair.generate()
+    exchange = ExchangeService(
+        root / "exchange", exchange_key, issuer_key.public_hex, clock,
+        issuer=issuer,
+    )
+
     links = {
         p.LOCKER_A: SimLink(f"link-{p.LOCKER_A}->issuer"),
         p.LOCKER_B: SimLink(f"link-{p.LOCKER_B}->issuer"),
@@ -88,12 +121,12 @@ def build_world(root: Optional[str | Path] = None, week: int = 1) -> World:
         p.LOCKER_A: Locker(
             p.LOCKER_A, root / "lockers" / "locker-a", locker_keys[p.LOCKER_A],
             issuer_key.public_hex, verifier_key.public_hex, clock,
-            link=links[p.LOCKER_A],
+            link=links[p.LOCKER_A], exchange=exchange,
         ),
         p.LOCKER_B: Locker(
             p.LOCKER_B, root / "lockers" / "locker-b", locker_keys[p.LOCKER_B],
             issuer_key.public_hex, verifier_key.public_hex, clock,
-            link=links[p.LOCKER_B],
+            link=links[p.LOCKER_B], exchange=exchange,
         ),
     }
 
@@ -107,5 +140,6 @@ def build_world(root: Optional[str | Path] = None, week: int = 1) -> World:
         issuer=issuer,
         verifier=verifier,
         lockers=lockers,
+        exchange=exchange,
         links=links,
     )

@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 from . import protocol as p
 from .codec import open_seal, seal
 from .ed25519 import KeyPair
+from .idempotency import IdempotencyStore, RequestConflict
 from .network import LinkDown, SimLink
 from .storage import append_jsonl, atomic_write_json, read_json, read_jsonl
 
@@ -37,7 +38,7 @@ class Locker:
     def __init__(self, locker_id: str, state_dir: str | Path, key: KeyPair,
                  issuer_public_hex: str, verifier_public_hex: str,
                  clock: Any, link: Optional[SimLink] = None,
-                 slot_count: int = 10):
+                 slot_count: int = 10, exchange: Any = None):
         self.locker_id = locker_id
         self.dir = Path(state_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -47,6 +48,10 @@ class Locker:
         self.verifier_public_hex = verifier_public_hex
         self.clock = clock
         self.link = link or SimLink(f"link-{locker_id}")
+        # Optional exchange service.  When absent (or when this locker is not
+        # among the exchange-enabled libraries) return processing is exactly
+        # the legacy flow with no incoming-item id check.
+        self.exchange = exchange
         self._lock = threading.RLock()
 
         self.wal_path = self.dir / "wal.jsonl"
@@ -54,6 +59,8 @@ class Locker:
         self.cabinet_path = self.dir / "cabinet.json"
         self.receipts_path = self.dir / "receipts.jsonl"
         self.key_path = self.dir / "key.json"
+        # Request-id ledger for exchange-era returns (exactly-once 收件).
+        self.return_idem = IdempotencyStore(self.dir / "return_requests.json", clock)
 
         # Persist the key so a restart can reconstruct the same locker identity.
         atomic_write_json(self.key_path, {"locker_id": locker_id, "seed_hex": key.seed_hex})
@@ -256,12 +263,49 @@ class Locker:
         }
 
     # ---------------------------------------------------------------- return
-    def return_item(self, credential: Dict[str, Any], issuer: Any) -> Dict[str, Any]:
-        """Accept a returned instrument and sign a return receipt."""
+    def return_item(self, credential: Dict[str, Any], issuer: Any,
+                    presented_item_id: Optional[str] = None,
+                    request_id: Optional[str] = None) -> Dict[str, Any]:
+        """Accept a returned instrument and sign a return receipt.
+
+        Legacy behaviour (exchange subsystem absent or this locker not
+        exchange-enabled): the receipt records the instrument from the
+        original BORROW event and no incoming id is checked.
+
+        Exchange-enabled lockers additionally verify ``presented_item_id``
+        against the item this borrowing currently owes (which after a settled
+        swap is the swapped-in physical item).  A mismatch rejects the return
+        before any RETURN event or receipt is produced.  The original pickup
+        instrument stays in the immutable BORROW record; the RETURN event and
+        receipt carry both the returned id and ``original_instrument_id``.
+
+        When ``request_id`` is supplied the whole acceptance is idempotent:
+        a resend with the same id/content returns the original result (same
+        receipt); the same request id with changed content is rejected.
+        """
         cred = open_seal(credential, self.issuer_public_hex)
         if cred is None or cred.get("kind") != "anon_credential":
             return {"ok": False, "reason": p.BAD_CREDENTIAL}
 
+        content = {"credential": credential,
+                   "presented_item_id": presented_item_id}
+        try:
+            if request_id:
+                result, replayed = self.return_idem.call(
+                    request_id, "return_item", content,
+                    lambda: self._return_once(cred, issuer, presented_item_id),
+                )
+                if isinstance(result, dict):
+                    result = dict(result)
+                    result["replayed"] = replayed
+                return result
+            return self._return_once(cred, issuer, presented_item_id)
+        except RequestConflict as exc:
+            return {"ok": False, "reason": p.REQUEST_ID_CONFLICT,
+                    "detail": str(exc)}
+
+    def _return_once(self, cred: Dict[str, Any], issuer: Any,
+                     presented_item_id: Optional[str]) -> Dict[str, Any]:
         tag = cred["tag"]
         record = issuer.get_record(tag)
         if record is None:
@@ -270,6 +314,39 @@ class Locker:
             return {"ok": False, "reason": p.ALREADY_RETURNED, "tag": tag}
 
         borrow_event = record["borrow_event"]
+        original_item_id = borrow_event.get("instrument_id")
+
+        exchange_verdict: Optional[Dict[str, Any]] = None
+        returned_item_id = original_item_id
+        extra_event: Dict[str, Any] = {}
+        extra_receipt: Dict[str, Any] = {}
+
+        exchange_enabled = (
+            self.exchange is not None
+            and self.exchange.is_library_enabled(self.locker_id)
+        )
+        if exchange_enabled:
+            if not isinstance(presented_item_id, str) or not presented_item_id.strip():
+                return {"ok": False, "reason": p.MISSING_ITEM_ID, "tag": tag}
+            # The exchange call is the linearization point for the overlap of
+            # return vs. confirm/withdraw/rollover: it either accepts the
+            # current-due item and invalidates pending rings, or rejects.
+            exchange_verdict = self.exchange.accept_return(
+                tag, presented_item_id.strip(), self.locker_id,
+            )
+            if not exchange_verdict.get("ok"):
+                return exchange_verdict
+            returned_item_id = exchange_verdict["accepted_item_id"]
+            if exchange_verdict.get("original_item_id") \
+                    and exchange_verdict["original_item_id"] != returned_item_id:
+                extra_event["original_instrument_id"] = \
+                    exchange_verdict["original_item_id"]
+                extra_receipt["original_instrument_id"] = \
+                    exchange_verdict["original_item_id"]
+            if exchange_verdict.get("swap_deal_id"):
+                extra_event["swap_deal_id"] = exchange_verdict["swap_deal_id"]
+                extra_receipt["swap_deal_id"] = exchange_verdict["swap_deal_id"]
+
         event_body = p.locker_event_body(
             event_type="RETURN",
             locker_id=self.locker_id,
@@ -277,8 +354,9 @@ class Locker:
             tag=tag,
             ts=self.clock.now(),
             claim_id=record.get("claim_id"),
-            instrument_id=borrow_event.get("instrument_id"),
+            instrument_id=returned_item_id,
             borrow_locker=borrow_event.get("locker_id"),
+            **extra_event,
         )
         event_envelope = self._emit(event_body)
         flush = self.flush_outbox(issuer)
@@ -289,9 +367,10 @@ class Locker:
             week=cred["week"],
             tag=tag,
             event_id=event_body["event_id"],
-            instrument_id=borrow_event.get("instrument_id", "inst-unknown"),
+            instrument_id=returned_item_id,
             ts=self.clock.now(),
         )
+        receipt_body.update(extra_receipt)
         receipt = seal(receipt_body, self.key)
         append_jsonl(self.receipts_path, receipt)
 
@@ -302,8 +381,13 @@ class Locker:
             "locker_id": self.locker_id,
             "tag": tag,
             "return_event_id": event_body["event_id"],
+            "instrument_id": returned_item_id,
+            "original_instrument_id": extra_receipt.get(
+                "original_instrument_id", original_item_id),
+            "swap_deal_id": extra_receipt.get("swap_deal_id"),
             "receipt": receipt,
             "delivery": flush,
+            "exchange": exchange_verdict,
         }
 
     # ------------------------------------------------------------ reconciliation

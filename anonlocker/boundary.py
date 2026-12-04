@@ -146,4 +146,27 @@ def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
         },
     })
 
+    # 6. Exchange service store is tag/item/plan-keyed with no identity or
+    #    money fields, and its event log is signed by its own key.
+    exchange = getattr(world, "exchange", None)
+    if exchange is not None:
+        ex_hits = [
+            s for s in p.VERIFIER_STORE_FORBIDDEN_SUBSTRINGS
+            if any(s.encode() in f.read_bytes() for f in _all_files(exchange.dir))
+        ]
+        checks.append({
+            "name": "互换服务磁盘存储不含 student_id/押金/支付令牌（仅 tag/实物编号/意向/方案）",
+            "ok": not ex_hits,
+            "detail": {"forbidden_hits": ex_hits, "dir": str(exchange.dir)},
+        })
+        bad_ex_events = [
+            b.get("event_id") for b in exchange.event_bodies()
+            if b.get("kind") != "exchange_event"
+        ]
+        checks.append({
+            "name": "互换服务事件日志全部为其密钥签名的 exchange_event",
+            "ok": not bad_ex_events,
+            "detail": {"bad_events": bad_ex_events},
+        })
+
     return checks

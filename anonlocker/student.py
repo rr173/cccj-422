@@ -69,3 +69,77 @@ class Student:
     def return_at(self, locker: Any, credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         cred = credential if credential is not None else self.credentials[-1]
         return locker.return_item(cred, self.world.issuer)
+
+    # ------------------------------------------------------------- exchange
+    # Thin wallet over the world's ExchangeService backend (the unified
+    # ``call`` entry).  The student authenticates with their own weekly
+    # credential envelope; the service never sees their real student id.
+    def _exchange_credential(self, credential: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return credential if credential is not None else self.credentials[-1]
+
+    def exchange_call(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self.world.exchange.call(request)
+
+    def register_exchange_intent(self, want_categories: list, request_id: str,
+                                 credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "register_intent",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+            "want_categories": list(want_categories),
+        })
+
+    def withdraw_exchange_intent(self, request_id: str,
+                                 credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "withdraw_intent",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+        })
+
+    def reregister_exchange_intent(self, want_categories: list, request_id: str,
+                                    credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "reregister_intent",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+            "want_categories": list(want_categories),
+        })
+
+    def confirm_exchange_plan(self, plan_id: str, request_id: str,
+                              credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "confirm_plan",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+            "plan_id": plan_id,
+        })
+
+    def exchange_view(self, credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "my_view",
+            "credential": self._exchange_credential(credential),
+        })
+
+    def get_exchange_plan(self, plan_id: str,
+                          credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.exchange.call({
+            "op": "get_plan",
+            "credential": self._exchange_credential(credential),
+            "plan_id": plan_id,
+        })
+
+    def return_exchanged_at(self, locker: Any, presented_item_id: str,
+                            request_id: Optional[str] = None,
+                            credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Return the physical item currently in hand after a swap.
+
+        The exchange-enabled cabinet checks ``presented_item_id`` against the
+        borrowing's current due item in the existing return flow.
+        """
+        cred = self._exchange_credential(credential)
+        return locker.return_item(
+            cred, self.world.issuer,
+            presented_item_id=presented_item_id,
+            request_id=request_id,
+        )
