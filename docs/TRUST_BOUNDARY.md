@@ -143,6 +143,35 @@ UTF-8），因此同一条消息在任何语言/库下签名一致。
   `exchange_event`。`tests/test_exchange.py::TestExchangeBoundaryAndAudit` 与
   `run_exchange_demo.py` 第 8 节持续执行。
 
+### 2.6 预约备货服务（Reservation，本次新增）——只认周凭据伪名、实物/车次/订单编号
+
+详见 [`RESERVATION.md`](RESERVATION.md)。预约服务是学校运营的备货协调方，自带
+Ed25519 密钥与独立状态目录 `reservation/`（`reservation_state.json / requests.json /
+events.jsonl / key.json`），在世界装配时 Always 创建，但只有
+`enable_reservation` 启用的试点柜才走预约领用/现场备货门/归还入库。
+
+- **它能看到**：学生周凭据经发放处公钥验签后的 `week/tag/cred_id`（可选挂接
+  Verifier 做吊销检查）；校方录入的 `instrument_id↔category↔柜位`；车次
+  （起讫柜、时隙、共享车位、状态、装载/实收清单、ETA 历史）；订单
+  （`order_id/seq/tag/目标柜/品类/时隙/状态/分配实物与路由/通知`）；请求号
+  幂等记录。它**不持有 `student_id`、押金、支付令牌**；AST 隔离巡检
+  `reservation_source_isolated` 证明其源码不导入 issuer/locker/payment/world/
+  student/boundary/exchange。
+- **学生端只有逐人投影**：`my_view/get_order` 按凭据 `tag` 过滤，投影不含
+  `tag` 字段本身；非属主查询返回 `NOT_ORDER_OWNER/UNKNOWN_ORDER` 而不泄露订单
+  存在性；测试断言他人 `tag/order_id` 不出现在本人视图 JSON。完整 tag 键控
+  状态只在校方 `board/admin_snapshot`。
+- **柜端边界延续**：预约领用仍由柜机用自己的密钥向 Verifier 抢同一个 tag CAS
+  （防双领不变），BORROW WAL 仅在白名单内新增 `reservation_id`；柜端不接收
+  学生身份，只看到 tag、预约号与规划实物编号。归还入库钩子只把**实际来件
+  编号**（互换后即换入实物）写入预约库存，不改变付款边界——Payment 仍只凭
+  本人令牌+柜签名回执退款，与预约模块零 import、零枚举面。
+- 可执行巡检 `inspect_boundary(world)` 再新增三项：扫描 `reservation/` 全部
+  文件不含 `stu-/student_id/deposit/payment_token`；预约事件日志均为本服务
+  密钥签名的 `reservation_event`；预约源码模块隔离。
+  `tests/test_reservation.py::TestBoundaryAndDemo` 与 `run_reservation_demo.py`
+  第 7 章持续执行。
+
 ## 3. 数据流与边界穿越
 
 ```
@@ -195,12 +224,16 @@ Issuer 生成随机 tag τ，用 Issuer 私钥签 C=(week,τ,cred_id,…)
 
 ## 5. 边界的自动化执行
 
-- `anonlocker/boundary.py::inspect_boundary(world)` 输出 11 项检查，覆盖：
+- `anonlocker/boundary.py::inspect_boundary(world)` 输出 16 项检查，覆盖：
   Verifier 目录禁词扫描、两个柜 WAL/回执字段白名单与签名有效性、柜态文件禁词、
-  Payment 枚举 API 缺失、Payment 源码导入隔离、发放处映射存在、Payment 台账内容；
+  Payment 枚举 API 缺失、Payment 源码导入隔离、发放处映射存在、Payment 台账内容、
+  互换服务存储禁词与签名事件、预约备货服务存储禁词/签名事件/源码隔离；
 - `tests/test_system.py::TestTrustBoundaryInspection` 在一个跑过并行借还、跨柜
   归还退款、两类取消的完整世界上要求全部检查通过；
-- `run_demo.py` 第 7 节逐条打印这些检查。
+- `tests/test_exchange.py` 与 `tests/test_reservation.py::TestBoundaryAndDemo`
+  在含互换/预约活动的世界上再次要求 `inspect_boundary` 全绿；
+- `run_demo.py` 第 7 节、`run_exchange_demo.py` 第 8 节、
+  `run_reservation_demo.py` 第 7 章逐条打印这些检查。
 
 ## 6. 明确不在本边界模型内的事项
 

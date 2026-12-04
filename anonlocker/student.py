@@ -143,3 +143,65 @@ class Student:
             presented_item_id=presented_item_id,
             request_id=request_id,
         )
+
+    # ----------------------------------------------------------- reservation
+    def reservation_call(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self.world.reservation.call(request)
+
+    def reserve_instrument(self, locker_id: str, category: str, slot: int,
+                           request_id: str,
+                           credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Book one category at one cabinet for one future pickup slot."""
+        return self.world.reservation.call({
+            "op": "create_reservation",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+            "locker_id": locker_id,
+            "category": category,
+            "slot": slot,
+        })
+
+    def cancel_reservation(self, request_id: str,
+                          order_id: Optional[str] = None,
+                          credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.reservation.call({
+            "op": "cancel_reservation",
+            "request_id": request_id,
+            "credential": self._exchange_credential(credential),
+            "order_id": order_id,
+        })
+
+    def my_reservations(self, credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.reservation.call({
+            "op": "my_view",
+            "credential": self._exchange_credential(credential),
+        })
+
+    def get_reservation(self, order_id: str,
+                        credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.world.reservation.call({
+            "op": "get_order",
+            "credential": self._exchange_credential(credential),
+            "order_id": order_id,
+        })
+
+    def pickup_reserved_at(self, locker: Any, order_id: str, request_id: str,
+                           credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Fulfil the reservation at the agreed cabinet via the cabinet endpoint.
+
+        Goes through the locker's reserved-pickup flow: pre-claim stock check,
+        Verifier tag CAS (anti-double-claim), simulated opening and signed WAL.
+        """
+        cred = self._exchange_credential(credential)
+        return locker.reserved_pickup(
+            cred, order_id, self.world.verifier, self.world.issuer,
+            request_id=request_id,
+        )
+
+    def walkin_borrow_at(self, locker: Any, category: Optional[str] = None,
+                         credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Cancel-then-walk-in path at a reservation-enabled pilot cabinet."""
+        cred = self._exchange_credential(credential)
+        return locker.borrow(
+            cred, self.world.verifier, self.world.issuer, category=category,
+        )

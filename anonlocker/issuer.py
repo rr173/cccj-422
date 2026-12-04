@@ -52,6 +52,9 @@ class Issuer:
         self.locker_pubkeys: Dict[str, str] = dict(locker_pubkeys)
         self.clock = clock
         self.verifier = None  # wired by the world builder
+        # Optional reservation/备货 service; its on_credential_revoked hook
+        # releases live reservations when a weekly credential is cancelled.
+        self.reservation = None
 
         self._lock = threading.RLock()
         self._registry: Dict[str, Any] = read_json(
@@ -215,6 +218,16 @@ class Issuer:
 
             stu["last_cancellation"] = result
             self._persist_registry()
+
+            # Release any live reservations keyed by this student's weekly
+            # tags ("取消凭据…释放预约").  Already-dispatched transport is
+            # untouched and its goods are still received normally.
+            if self.reservation is not None:
+                result["reservation"] = self.reservation.on_credential_revoked(
+                    student_tags, reason="credential_cancelled"
+                )
+                stu["last_cancellation"] = result
+                self._persist_registry()
             return result
 
     # ------------------------------------------------------- locker event inbox

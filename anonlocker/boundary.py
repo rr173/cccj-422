@@ -58,6 +58,37 @@ def payment_has_no_enumeration_api() -> Tuple[bool, List[str]]:
     return (not bad), bad
 
 
+def reservation_source_isolated() -> Tuple[bool, str]:
+    """Reservation backend must not import identity/money/locker components.
+
+    It authenticates weekly credentials with the Issuer *public* key and only
+    receives an optional Verifier object at runtime; its source must not pull
+    in the Issuer registry, Payment, Locker or World modules.
+    """
+    from . import reservation as reservation_module
+    src = Path(reservation_module.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden_modules = {
+        "issuer", "locker", "payment", "audit", "world", "student",
+        "boundary", "exchange",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("anonlocker."):
+                part = node.module.split(".")[1]
+                if part in forbidden_modules:
+                    return False, f"reservation imports anonlocker.{part}"
+            elif node.level and node.module in forbidden_modules:
+                return False, f"reservation imports relative .{node.module}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("anonlocker."):
+                    part = alias.name.split(".")[1]
+                    if part in forbidden_modules:
+                        return False, f"reservation imports {alias.name}"
+    return True, "reservation imports only codec/storage/ed25519/idempotency/protocol"
+
+
 def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
 
@@ -167,6 +198,36 @@ def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
             "name": "互换服务事件日志全部为其密钥签名的 exchange_event",
             "ok": not bad_ex_events,
             "detail": {"bad_events": bad_ex_events},
+        })
+
+    # 7. Reservation service store is tag/item/trip/order-keyed with no
+    #    identity or money fields; its event log is signed by its own key and
+    #    its source stays isolated from identity/money/locker modules.
+    reservation = getattr(world, "reservation", None)
+    if reservation is not None:
+        res_hits = [
+            s for s in p.VERIFIER_STORE_FORBIDDEN_SUBSTRINGS
+            if any(s.encode() in f.read_bytes() for f in _all_files(reservation.dir))
+        ]
+        checks.append({
+            "name": "预约备货服务磁盘存储不含 student_id/押金/支付令牌（仅 tag/实物/车次/预约）",
+            "ok": not res_hits,
+            "detail": {"forbidden_hits": res_hits, "dir": str(reservation.dir)},
+        })
+        bad_res_events = [
+            b.get("event_id") for b in reservation.event_bodies()
+            if b.get("kind") != "reservation_event"
+        ]
+        checks.append({
+            "name": "预约备货服务事件日志全部为其密钥签名的 reservation_event",
+            "ok": not bad_res_events,
+            "detail": {"bad_events": bad_res_events},
+        })
+        ok_src, src_detail = reservation_source_isolated()
+        checks.append({
+            "name": "预约备货源码不依赖发放处/付款/柜端/互换模块（仅验签发公钥）",
+            "ok": ok_src,
+            "detail": {"module_boundary": src_detail},
         })
 
     return checks
