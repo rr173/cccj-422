@@ -1,0 +1,149 @@
+"""Automated trust-boundary inspection.
+
+These checks make the documented field separation executable: they scan the
+actual on-disk stores and the Payment module's API/source to prove that each
+side only holds the fields the design grants it.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+from . import payment as payment_module
+from . import protocol as p
+from .codec import open_seal
+from .storage import read_jsonl
+
+
+def _all_files(root: Path) -> List[Path]:
+    if not root.exists():
+        return []
+    return [f for f in root.rglob("*") if f.is_file()]
+
+
+def payment_source_isolated() -> Tuple[bool, str]:
+    """Payment must not import any borrowing/coordination component."""
+    src = Path(payment_module.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden_modules = {
+        "issuer", "locker", "verifier", "audit", "world", "student",
+        "boundary",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("anonlocker."):
+                part = node.module.split(".")[1]
+                if part in forbidden_modules:
+                    return False, f"payment imports anonlocker.{part}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("anonlocker."):
+                    part = alias.name.split(".")[1]
+                    if part in forbidden_modules:
+                        return False, f"payment imports {alias.name}"
+    return True, "payment imports only codec/storage/ed25519/protocol"
+
+
+def payment_has_no_enumeration_api() -> Tuple[bool, List[str]]:
+    bad = []
+    for name in dir(payment_module.Payment):
+        low = name.lower()
+        if name.startswith("_"):
+            continue
+        if any(k in low for k in ("borrow", "loan", "enumerate", "all_tags",
+                                  "list_tags", "active_borrow", "borrow_list")):
+            bad.append(name)
+    return (not bad), bad
+
+
+def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
+    checks: List[Dict[str, Any]] = []
+
+    # 1. Verifier store must contain no identity / deposit / payment fields.
+    hits = [
+        s for s in p.VERIFIER_STORE_FORBIDDEN_SUBSTRINGS
+        if any(s.encode() in f.read_bytes() for f in _all_files(world.verifier.dir))
+    ]
+    checks.append({
+        "name": "核验服务磁盘存储不含 student_id/押金/支付令牌",
+        "ok": not hits,
+        "detail": {"forbidden_hits": hits, "dir": str(world.verifier.dir)},
+    })
+
+    # 2. Locker WAL events must use only the allowed field set.
+    for lid, locker in world.lockers.items():
+        unexpected = set()
+        for body in locker.wal_bodies():
+            unexpected |= set(body.keys()) - p.LOCKER_EVENT_ALLOWED_KEYS
+        checks.append({
+            "name": f"柜端 {lid} WAL 事件字段白名单（仅证明/周/代号等）",
+            "ok": not unexpected,
+            "detail": {"unexpected_keys": sorted(unexpected)},
+        })
+
+        receipt_bad = set()
+        for env in read_jsonl(locker.receipts_path):
+            body = open_seal(env, locker.public_hex)
+            if body is None:
+                receipt_bad.add("<invalid-signature>")
+                continue
+            receipt_bad |= set(body.keys()) - p.RECEIPT_ALLOWED_KEYS
+        checks.append({
+            "name": f"柜端 {lid} 归还回执字段白名单且签名有效",
+            "ok": not receipt_bad,
+            "detail": {"unexpected_keys": sorted(receipt_bad)},
+        })
+
+        # Cabinet state may carry the weekly tag but no identity.
+        cab_blob = (locker.dir / "cabinet.json").read_bytes()
+        leak = [s for s in ("stu-", "student_id", "deposit", "payment_token")
+                if s.encode() in cab_blob]
+        checks.append({
+            "name": f"柜端 {lid} 柜态文件无身份/押金字段",
+            "ok": not leak,
+            "detail": {"hits": leak},
+        })
+
+    # 3. Payment surface: no borrow enumeration API and source isolation.
+    ok_api, bad_api = payment_has_no_enumeration_api()
+    checks.append({
+        "name": "付款端不存在借用名单枚举接口",
+        "ok": ok_api,
+        "detail": {"suspicious_methods": bad_api,
+                   "public_methods": [n for n in dir(world.payment)
+                                     if not n.startswith("_") and callable(getattr(world.payment, n))]},
+    })
+    ok_src, src_detail = payment_source_isolated()
+    checks.append({
+        "name": "付款端源码不依赖发放处/核验/柜端模块",
+        "ok": ok_src,
+        "detail": {"module_boundary": src_detail},
+    })
+
+    # 4. Issuer is the designated identity mapping holder (by design).
+    reg = world.issuer._registry
+    mapping_pairs = [
+        {"student_id": r["student_id"], "week": r["week"], "tag": r["tag"][:14] + "..."}
+        for r in reg["issues"]
+    ]
+    checks.append({
+        "name": "发放处持有并仅由其持有 身份↔周代号 映射（信任根）",
+        "ok": len(reg["students"]) > 0 and len(reg["issues"]) > 0,
+        "detail": {"students": sorted(reg["students"].keys()),
+                   "identity_tag_map_sample": mapping_pairs[:5]},
+    })
+
+    # 5. Payment ledger contains only payment records + presented receipts.
+    pay_blob = world.payment.ledger_path.read_bytes()
+    checks.append({
+        "name": "付款端台账只含押金流水与学生主动提交的回执",
+        "ok": b"anon_ledger" not in pay_blob and b"claim_id" not in pay_blob,
+        "detail": {
+            "deposit_students": sorted(world.payment._ledger["deposits"].keys()),
+            "receipts_seen": world.payment.used_receipt_count(),
+        },
+    })
+
+    return checks

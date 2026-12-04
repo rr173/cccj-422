@@ -1,0 +1,165 @@
+"""Protocol constants and message-body factories.
+
+Wire objects are plain JSON-friendly dicts.  Components seal bodies with their
+Ed25519 keys via :mod:`anonlocker.codec`.
+
+Privacy vocabulary
+------------------
+* ``student_id`` : real identity, known only to the Issuer (school desk) and
+  the Payment side (payer of record).
+* ``tag``        : the per-(student, week) random anti-double-claim code.
+  It is the only per-week pseudonym the lockers and the verification service
+  ever see.  A fresh independent tag is generated for every weekly credential,
+  so old and new weeks cannot be correlated from locker/verifier views.
+* ``cred_id``    : unique id of one credential (used by the Issuer registry).
+* ``event_id``   : id of a signed locker lifecycle event (WAL / ledger).
+* ``receipt_id`` : single-use return receipt id (Payment replay protection).
+"""
+
+from __future__ import annotations
+
+import secrets
+from typing import Any, Dict, List, Optional
+
+ISSUER_ID = "issuer-main"
+VERIFIER_ID = "verifier-online"
+LOCKER_A = "locker-a"
+LOCKER_B = "locker-b"
+LOCKER_IDS: List[str] = [LOCKER_A, LOCKER_B]
+
+# Outcome / rejection reasons
+OK = "OK"
+BAD_SIGNATURE = "BAD_SIGNATURE"
+BAD_CREDENTIAL = "BAD_CREDENTIAL"
+BAD_ACK = "BAD_ACK"
+BAD_REQUEST = "BAD_REQUEST"
+UNKNOWN_LOCKER = "UNKNOWN_LOCKER"
+WEEK_MISMATCH = "WEEK_MISMATCH"
+REVOKED = "REVOKED"
+DOUBLE_SPEND = "DOUBLE_SPEND"
+DEPOSIT_NOT_HELD = "DEPOSIT_NOT_HELD"
+DEPOSIT_ALREADY_HELD = "DEPOSIT_ALREADY_HELD"
+ALREADY_ISSUED = "ALREADY_ISSUED"
+STUDENT_CANCELLED = "STUDENT_CANCELLED"
+NO_BORROW_RECORD = "NO_BORROW_RECORD"
+ALREADY_RETURNED = "ALREADY_RETURNED"
+BAD_PAYMENT_TOKEN = "BAD_PAYMENT_TOKEN"
+BAD_RECEIPT = "BAD_RECEIPT"
+RECEIPT_REPLAY = "RECEIPT_REPLAY"
+LINK_DOWN = "LINK_DOWN"
+NO_AVAILABLE_INSTRUMENT = "NO_AVAILABLE_INSTRUMENT"
+
+
+def new_id(prefix: str, random_bytes: int = 16) -> str:
+    """Return ``prefix`` + cryptographically random hex."""
+    return f"{prefix}{secrets.token_hex(random_bytes)}"
+
+
+def credential_body(week: int, tag: Optional[str] = None,
+                    cred_id: Optional[str] = None,
+                    issued_at: Optional[int] = None) -> Dict[str, Any]:
+    """Unsigned body of the anonymous weekly credential ("原票")."""
+    return {
+        "kind": "anon_credential",
+        "v": 1,
+        "issuer": ISSUER_ID,
+        "cred_id": cred_id or new_id("cred-"),
+        "week": int(week),
+        # Weekly anti-double-claim code: 128 bits of independent randomness.
+        "tag": tag or new_id("tg-", 16),
+        "issued_at": issued_at if issued_at is not None else 0,
+    }
+
+
+def revocation_list_body(epoch: int, tags: List[str], week: int,
+                         cancellation_id: str, issued_at: int,
+                         reason: str = "desk_cancellation") -> Dict[str, Any]:
+    """Signed cumulative revocation list published by the Issuer."""
+    return {
+        "kind": "revocation_list",
+        "v": 1,
+        "issuer": ISSUER_ID,
+        "epoch": int(epoch),
+        "week": int(week),
+        "reason": reason,
+        "cancellation_id": cancellation_id,
+        # Cumulative set of revoked tags; sorted for canonical stability.
+        "revoked_tags": sorted(set(tags)),
+        "issued_at": int(issued_at),
+    }
+
+
+def claim_request_body(locker_id: str, credential: Dict[str, Any],
+                       ts: int, nonce: Optional[str] = None) -> Dict[str, Any]:
+    """Locker -> Verifier atomic claim request (signed by the locker)."""
+    return {
+        "kind": "claim_request",
+        "locker_id": locker_id,
+        "ts": int(ts),
+        "nonce": nonce or new_id("nonce-", 8),
+        "credential": credential,
+    }
+
+
+def claim_ack_body(claim: Dict[str, Any]) -> Dict[str, Any]:
+    """Verifier -> Locker signed claim acknowledgement."""
+    return {
+        "kind": "claim_ack",
+        "v": 1,
+        "verifier": VERIFIER_ID,
+        "claim_id": claim["claim_id"],
+        "tag": claim["tag"],
+        "cred_id": claim["cred_id"],
+        "week": claim["week"],
+        "locker_id": claim["locker_id"],
+        "revocation_epoch": claim["revocation_epoch"],
+        "ts": claim["ts"],
+    }
+
+
+def locker_event_body(event_type: str, locker_id: str, week: int, tag: str,
+                      ts: int, event_id: Optional[str] = None,
+                      **extra: Any) -> Dict[str, Any]:
+    """Signed lifecycle event appended to a locker WAL and sent to the desk."""
+    body: Dict[str, Any] = {
+        "kind": "locker_event",
+        "v": 1,
+        "event_id": event_id or new_id("ev-"),
+        "type": event_type,  # "BORROW" or "RETURN"
+        "locker_id": locker_id,
+        "week": int(week),
+        "tag": tag,
+        "ts": int(ts),
+    }
+    body.update(extra)
+    return body
+
+
+def return_receipt_body(receipt_id: str, locker_id: str, week: int, tag: str,
+                        event_id: str, instrument_id: str, ts: int) -> Dict[str, Any]:
+    """Locker-signed return receipt handed to the student for the Payment side."""
+    return {
+        "kind": "return_receipt",
+        "v": 1,
+        "receipt_id": receipt_id,
+        "locker_id": locker_id,
+        "week": int(week),
+        "tag": tag,
+        "event_id": event_id,
+        "instrument_id": instrument_id,
+        "ts": int(ts),
+    }
+
+
+# The exact field set a locker WAL / receipt is allowed to contain.  Used by
+# the trust-boundary tests to prove no identity/deposit fields ever leak to
+# the cabinet side.
+LOCKER_EVENT_ALLOWED_KEYS = {
+    "kind", "v", "event_id", "type", "locker_id", "week", "tag", "ts",
+    "claim_id", "cred_id", "instrument_id", "slot_id", "borrow_locker", "sig",
+}
+RECEIPT_ALLOWED_KEYS = {
+    "kind", "v", "receipt_id", "locker_id", "week", "tag", "event_id",
+    "instrument_id", "ts", "sig",
+}
+VERIFIER_STORE_FORBIDDEN_SUBSTRINGS = ("stu-", "student_id", "deposit", "payment_token")

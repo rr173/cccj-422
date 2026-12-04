@@ -1,0 +1,360 @@
+"""独立取货柜 (pickup locker) simulation.
+
+Each locker is an independent party with its own Ed25519 key and its own
+state directory containing:
+
+* ``wal.jsonl``   - append-only, fsynced signed lifecycle events (the local
+                    fact log that survives a crash/restart);
+* ``outbox.json``- event ids not yet acknowledged by the Issuer;
+* ``cabinet.json``- simulated cabinet slots / instrument state (only *opening*
+                    is simulated; no real hardware is driven);
+* ``receipts.jsonl`` - return receipts this locker has signed;
+* ``key.json``    - its Ed25519 seed (simulation key storage).
+
+At borrow time the locker first obtains an atomic claim verdict from the
+online Verifier (CAS on the weekly tag), and only then performs the simulated
+opening and durably records the BORROW event.  The event is pushed to the
+Issuer through a best-effort outbox; if the link drops after opening, the
+event stays in the WAL/outbox and is replayed after restart/reconnect, which
+is exactly the reconciliation requirement.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import protocol as p
+from .codec import open_seal, seal
+from .ed25519 import KeyPair
+from .network import LinkDown, SimLink
+from .storage import append_jsonl, atomic_write_json, read_json, read_jsonl
+
+
+class Locker:
+    def __init__(self, locker_id: str, state_dir: str | Path, key: KeyPair,
+                 issuer_public_hex: str, verifier_public_hex: str,
+                 clock: Any, link: Optional[SimLink] = None,
+                 slot_count: int = 10):
+        self.locker_id = locker_id
+        self.dir = Path(state_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.key = key
+        self.public_hex = key.public_hex
+        self.issuer_public_hex = issuer_public_hex
+        self.verifier_public_hex = verifier_public_hex
+        self.clock = clock
+        self.link = link or SimLink(f"link-{locker_id}")
+        self._lock = threading.RLock()
+
+        self.wal_path = self.dir / "wal.jsonl"
+        self.outbox_path = self.dir / "outbox.json"
+        self.cabinet_path = self.dir / "cabinet.json"
+        self.receipts_path = self.dir / "receipts.jsonl"
+        self.key_path = self.dir / "key.json"
+
+        # Persist the key so a restart can reconstruct the same locker identity.
+        atomic_write_json(self.key_path, {"locker_id": locker_id, "seed_hex": key.seed_hex})
+
+        self.wal: List[Dict[str, Any]] = read_jsonl(self.wal_path)
+        self._wal_by_id: Dict[str, Dict[str, Any]] = {e["event_id"]: e for e in self.wal}
+
+        outbox = read_json(self.outbox_path, default={"pending": []})
+        self.pending: List[str] = list(outbox.get("pending", []))
+
+        self.cabinet: Dict[str, Any] = read_json(
+            self.cabinet_path,
+            default={
+                "locker_id": locker_id,
+                "slots": [
+                    {
+                        "slot_id": f"slot-{i:02d}",
+                        "instrument_id": f"inst-{locker_id}-{i:02d}",
+                        "status": "AVAILABLE",
+                        "tag": None,
+                    }
+                    for i in range(slot_count)
+                ],
+            },
+        )
+        self.cabinet.setdefault("slots", [])
+        self._persist_cabinet()
+
+    # ------------------------------------------------------------- restart
+    @classmethod
+    def restart(cls, locker_id: str, state_dir: str | Path,
+                issuer_public_hex: str, verifier_public_hex: str,
+                clock: Any, link: Optional[SimLink] = None) -> "Locker":
+        key_doc = read_json(Path(state_dir) / "key.json")
+        if not key_doc or "seed_hex" not in key_doc:
+            raise FileNotFoundError(f"no persisted key for locker {locker_id}")
+        key = KeyPair.from_seed_hex(key_doc["seed_hex"])
+        return cls(locker_id, state_dir, key, issuer_public_hex,
+                   verifier_public_hex, clock, link=link)
+
+    def crash(self) -> None:
+        """Simulate a hard crash: all in-memory state is discarded.
+
+        Every fact was fsynced to the WAL/outbox/cabinet files before the
+        crash point, so ``Locker.restart`` can recover.
+        """
+        self._crashed = True  # noqa: just a marker for scripts
+
+    # ------------------------------------------------------------- persistence
+    def _persist_outbox(self) -> None:
+        atomic_write_json(self.outbox_path, {"pending": self.pending})
+
+    def _persist_cabinet(self) -> None:
+        atomic_write_json(self.cabinet_path, self.cabinet)
+
+    def _emit(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        envelope = seal(body, self.key)
+        with self._lock:
+            append_jsonl(self.wal_path, envelope)
+            self.wal.append(envelope)
+            self._wal_by_id[body["event_id"]] = envelope
+            if body["event_id"] not in self.pending:
+                self.pending.append(body["event_id"])
+            self._persist_outbox()
+        return envelope
+
+    def flush_outbox(self, issuer: Any) -> Dict[str, Any]:
+        """Replay all undelivered WAL events to the Issuer (idempotent)."""
+        delivered: List[str] = []
+        errors: List[str] = []
+        with self._lock:
+            for event_id in list(self.pending):
+                envelope = self._wal_by_id.get(event_id)
+                if envelope is None:
+                    self.pending.remove(event_id)
+                    continue
+                try:
+                    ack = self.link.call(issuer.receive_event, envelope)
+                except LinkDown as exc:
+                    errors.append(str(exc))
+                    break
+                except Exception as exc:  # service-side rejection
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                    break
+                if not ack.get("ok"):
+                    errors.append(f"{event_id}: {ack.get('reason')}")
+                    break
+                self.pending.remove(event_id)
+                delivered.append(event_id)
+            self._persist_outbox()
+        return {
+            "delivered": delivered,
+            "errors": errors,
+            "still_pending": list(self.pending),
+        }
+
+    # ------------------------------------------------------------- cabinet sim
+    def _assign_instrument(self, tag: str, claim_id: str,
+                           cred_id: str) -> Dict[str, Any]:
+        with self._lock:
+            slot = next((s for s in self.cabinet["slots"] if s["status"] == "AVAILABLE"), None)
+            if slot is None:
+                idx = len(self.cabinet["slots"])
+                slot = {
+                    "slot_id": f"slot-{idx:02d}",
+                    "instrument_id": f"inst-{self.locker_id}-{idx:02d}",
+                    "status": "AVAILABLE",
+                    "tag": None,
+                }
+                self.cabinet["slots"].append(slot)
+            slot["status"] = "TAKEN"
+            slot["tag"] = tag
+            slot["claim_id"] = claim_id
+            slot["cred_id"] = cred_id
+            slot["opened_at"] = self.clock.now()
+            self._persist_cabinet()
+            return dict(slot)
+
+    def cabinet_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self.cabinet))
+
+    def wal_bodies(self) -> List[Dict[str, Any]]:
+        """Return verified unsigned event bodies from the WAL."""
+        bodies = []
+        for env in self.wal:
+            body = open_seal(env, self.public_hex)
+            if body is not None:
+                bodies.append(body)
+        return bodies
+
+    # ---------------------------------------------------------------- borrow
+    def borrow(self, credential: Dict[str, Any], verifier: Any, issuer: Any,
+               barrier: Optional[Any] = None) -> Dict[str, Any]:
+        """Present a weekly credential and (if the Verifier CAS wins) open."""
+        cred = open_seal(credential, self.issuer_public_hex)
+        if cred is None or cred.get("kind") != "anon_credential":
+            return {"ok": False, "reason": p.BAD_CREDENTIAL}
+        if int(cred["week"]) != int(self.clock.week):
+            return {
+                "ok": False,
+                "reason": p.WEEK_MISMATCH,
+                "detail": f"credential week {cred['week']} != current {self.clock.week}",
+            }
+
+        # Contention hook used by the parallel double-spend test.
+        if barrier is not None:
+            barrier.wait()
+
+        request_body = p.claim_request_body(
+            locker_id=self.locker_id,
+            credential=credential,
+            ts=self.clock.now(),
+        )
+        request_envelope = seal(request_body, self.key)
+        verdict = verifier.claim(request_envelope)
+        if not verdict.get("ok"):
+            return verdict
+
+        ack = open_seal(verdict["ack"], self.verifier_public_hex)
+        if ack is None or ack.get("kind") != "claim_ack":
+            return {"ok": False, "reason": p.BAD_ACK}
+
+        tag = ack["tag"]
+        # The single authorization has been won; now perform the simulated
+        # opening and make the fact durable BEFORE any desk message is sent.
+        slot = self._assign_instrument(tag, ack["claim_id"], ack["cred_id"])
+
+        event_body = p.locker_event_body(
+            event_type="BORROW",
+            locker_id=self.locker_id,
+            week=cred["week"],
+            tag=tag,
+            ts=self.clock.now(),
+            claim_id=ack["claim_id"],
+            cred_id=ack["cred_id"],
+            instrument_id=slot["instrument_id"],
+            slot_id=slot["slot_id"],
+        )
+        event_envelope = self._emit(event_body)
+
+        # Best-effort immediate delivery; a link drop is the modelled
+        # failure window and the outbox keeps the event for reconciliation.
+        flush = self.flush_outbox(issuer)
+
+        return {
+            "ok": True,
+            "opened": True,
+            "simulated_door": "OPENED (simulation only; no real hardware)",
+            "locker_id": self.locker_id,
+            "tag": tag,
+            "week": cred["week"],
+            "cred_id": ack["cred_id"],
+            "claim_id": ack["claim_id"],
+            "event_id": event_body["event_id"],
+            "instrument_id": slot["instrument_id"],
+            "slot_id": slot["slot_id"],
+            "revocation_epoch": ack["revocation_epoch"],
+            "delivery": flush,
+        }
+
+    # ---------------------------------------------------------------- return
+    def return_item(self, credential: Dict[str, Any], issuer: Any) -> Dict[str, Any]:
+        """Accept a returned instrument and sign a return receipt."""
+        cred = open_seal(credential, self.issuer_public_hex)
+        if cred is None or cred.get("kind") != "anon_credential":
+            return {"ok": False, "reason": p.BAD_CREDENTIAL}
+
+        tag = cred["tag"]
+        record = issuer.get_record(tag)
+        if record is None:
+            return {"ok": False, "reason": p.NO_BORROW_RECORD, "tag": tag}
+        if record.get("state") == "RETURNED":
+            return {"ok": False, "reason": p.ALREADY_RETURNED, "tag": tag}
+
+        borrow_event = record["borrow_event"]
+        event_body = p.locker_event_body(
+            event_type="RETURN",
+            locker_id=self.locker_id,
+            week=cred["week"],
+            tag=tag,
+            ts=self.clock.now(),
+            claim_id=record.get("claim_id"),
+            instrument_id=borrow_event.get("instrument_id"),
+            borrow_locker=borrow_event.get("locker_id"),
+        )
+        event_envelope = self._emit(event_body)
+        flush = self.flush_outbox(issuer)
+
+        receipt_body = p.return_receipt_body(
+            receipt_id=p.new_id("rcp-"),
+            locker_id=self.locker_id,
+            week=cred["week"],
+            tag=tag,
+            event_id=event_body["event_id"],
+            instrument_id=borrow_event.get("instrument_id", "inst-unknown"),
+            ts=self.clock.now(),
+        )
+        receipt = seal(receipt_body, self.key)
+        append_jsonl(self.receipts_path, receipt)
+
+        return {
+            "ok": True,
+            "accepted": True,
+            "simulated_door": "RETURN ACCEPTED (simulation only)",
+            "locker_id": self.locker_id,
+            "tag": tag,
+            "return_event_id": event_body["event_id"],
+            "receipt": receipt,
+            "delivery": flush,
+        }
+
+    # ------------------------------------------------------------ reconciliation
+    def reconcile(self, issuer: Any, verifier: Any) -> Dict[str, Any]:
+        """Restart-time reconciliation: replay outbox and cross-check facts."""
+        flush = self.flush_outbox(issuer)
+        claim_checks: List[Dict[str, Any]] = []
+        delivery_checks: List[Dict[str, Any]] = []
+        borrow_count = return_count = 0
+
+        for body in self.wal_bodies():
+            if body["type"] == "BORROW":
+                borrow_count += 1
+                claim = verifier.get_claim(body["tag"])
+                claim_ok = bool(
+                    claim is not None
+                    and claim["claim_id"] == body.get("claim_id")
+                    and claim["locker_id"] == self.locker_id
+                )
+                claim_checks.append({
+                    "event_id": body["event_id"],
+                    "tag": body["tag"],
+                    "claim_id": body.get("claim_id"),
+                    "ok": claim_ok,
+                })
+                delivery_checks.append({
+                    "event_id": body["event_id"],
+                    "tag": body["tag"],
+                    "issuer_delivered": issuer.event_delivered(body["event_id"]),
+                })
+            elif body["type"] == "RETURN":
+                return_count += 1
+                delivery_checks.append({
+                    "event_id": body["event_id"],
+                    "tag": body["tag"],
+                    "issuer_delivered": issuer.event_delivered(body["event_id"]),
+                })
+
+        ok = (
+            not flush["errors"]
+            and not flush["still_pending"]
+            and all(c["ok"] for c in claim_checks)
+            and all(c["issuer_delivered"] for c in delivery_checks)
+        )
+        return {
+            "ok": ok,
+            "locker_id": self.locker_id,
+            "wal_events": len(self.wal),
+            "borrow_events": borrow_count,
+            "return_events": return_count,
+            "flush": flush,
+            "claim_checks": claim_checks,
+            "delivery_checks": delivery_checks,
+        }

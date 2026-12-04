@@ -1,0 +1,10 @@
+# 本项目仅使用 Python 3.11 标准库；无第三方运行时依赖。
+# Ed25519 (RFC 8032) 由 anonlocker/ed25519.py 实现，
+# 并在 tests/test_system.py 中通过 RFC 8032 官方向量与系统 OpenSSL 互验。
+#
+# 运行：  python3 run_demo.py
+# 测试：  python3 run_tests.py
+#
+# 可选（生产化替换，非必需）：
+# cryptography>=42
+# pytest>=8
