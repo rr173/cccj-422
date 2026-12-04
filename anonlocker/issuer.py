@@ -277,6 +277,24 @@ class Issuer:
                     record["state"] = "RETURNED"
                     record["return_event"] = body
                     record["return_locker"] = body["locker_id"]
+            elif etype == "RECALL_REPLACE":
+                # Recall replacement hand-over at a cabinet: the original
+                # anonymous borrowing stays BORROWED (no settlement / receipt
+                # / refund); only an append-only chain fact is recorded so the
+                # delivered WAL event is acknowledged and replay-safe.  The
+                # current due item moves inside the exchange/recall stores.
+                record = self._ledger.get(tag)
+                if record is None:
+                    return {"ok": False, "reason": p.NO_BORROW_RECORD,
+                            "event_id": event_id}
+                record.setdefault("recall_replacements", []).append({
+                    "event_id": event_id,
+                    "recall_id": body.get("recall_id"),
+                    "old_item_id": body.get("recalled_item_id"),
+                    "new_item_id": body.get("instrument_id"),
+                    "locker_id": body["locker_id"],
+                    "ts": body.get("ts"),
+                })
             else:
                 return {"ok": False, "reason": "UNKNOWN_EVENT_TYPE", "event_id": event_id}
 

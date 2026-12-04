@@ -77,6 +77,7 @@ I_TRANSIT = "IN_TRANSIT"        # on a departed trip (item["trip_id"])
 I_PICKUP_HELD = "PICKUP_HELD"  # reserved pickup prepared, claim/opening in flight
 I_WALKIN_HELD = "WALKIN_HELD"   # walk-in gate selected it, claim/opening in flight
 I_OUT = "OUT"                   # handed to a student against a BORROW event
+I_RECALL_INSPECT = "RECALL_INSPECT"  # recalled physical item taken into 待检 cabinet
 
 # Trip lifecycle
 T_SCHEDULED = "SCHEDULED"
@@ -232,6 +233,11 @@ def solve_arrangement(orders: List[Dict[str, Any]],
                 continue
             if item.get("state") not in (I_STOCK, I_TRANSIT):
                 continue
+            # A recalled item stays on a departed fixed manifest (receipt rules
+            # are unchanged) but must never be planned for a new reservation:
+            # on receipt it goes straight to recall inspection.
+            if item.get("recall_id"):
+                continue
             for route in enumerate_item_routes(item, trips, now):
                 if route["target"] != target:
                     continue
@@ -333,6 +339,10 @@ class ReservationService:
         self.issuer_public_hex = issuer_public_hex
         self.clock = clock
         self.verifier = verifier
+        # Optional recall coordinator (duck-typed).  Recall blocking is carried
+        # by the item ``recall_id`` data marker so this module stays source
+        # isolated from the recall/issuer/locker modules.
+        self.recall: Any = None
 
         self._lock = threading.RLock()
         self.state_path = self.dir / "reservation_state.json"
@@ -1137,27 +1147,38 @@ class ReservationService:
             trip["actual_received"] = list(actual)
             trip["received_at_slot"] = now_slot
             trip["received_at"] = self.clock.now()
+            recall_quarantined: List[str] = []
             for iid in actual:
                 item = self._state["items"].get(iid)
                 if item is None:
                     # Defensive: a manifest item must exist; register it if not.
                     item = {"instrument_id": iid, "category": None}
                     self._state["items"][iid] = item
-                item["state"] = I_STOCK
-                item["location"] = trip["destination"]
                 item["trip_id"] = None
                 item["hold"] = None
                 item["held_tag"] = None
+                if item.get("recall_id"):
+                    # Departed manifest keeps the physical item and the original
+                    # receipt requirement; on actual receipt it goes DIRECTLY to
+                    # the destination cabinet's recall-inspection state.
+                    item["state"] = I_RECALL_INSPECT
+                    item["location"] = trip["destination"]
+                    recall_quarantined.append(iid)
+                else:
+                    item["state"] = I_STOCK
+                    item["location"] = trip["destination"]
             self._persist()
             self._record_event("TRIP_RECEIVED", trip_id=trip_id,
                                destination=trip["destination"],
                                actual_received=actual, count=len(actual),
+                               recall_quarantined=recall_quarantined,
                                at_slot=now_slot)
             return {
                 "ok": True, "trip_id": trip_id, "status": T_RECEIVED,
                 "destination": trip["destination"],
                 "actual_received": list(actual), "received_count": len(actual),
                 "received_at_slot": now_slot,
+                "recall_quarantined": recall_quarantined,
                 "board": self._trip_view(trip),
             }
 
@@ -1529,20 +1550,223 @@ class ReservationService:
                 added = True
             if return_event_id and item.get("last_return_event_id") == return_event_id:
                 return {"ok": True, "dedup": True, "item_id": iid,
-                        "location": locker_id, "category": item.get("category")}
-            item["state"] = I_STOCK
-            item["location"] = locker_id
+                        "location": locker_id, "category": item.get("category"),
+                        "recall_id": item.get("recall_id"),
+                        "recall_quarantined": item.get("state") == I_RECALL_INSPECT}
+            recall_id = item.get("recall_id")
             item["trip_id"] = None
             item["hold"] = None
             item["held_tag"] = None
             item["last_return_event_id"] = return_event_id
             item["last_return_at"] = self.clock.now()
+            if recall_id:
+                # A recalled item coming back through the original return flow
+                # settles the borrowing (the locker signs the normal receipt)
+                # but the physical item goes straight to 待检 at this cabinet.
+                item["state"] = I_RECALL_INSPECT
+                item["location"] = locker_id
+            else:
+                item["state"] = I_STOCK
+                item["location"] = locker_id
             self._persist()
             self._record_event("ITEM_RETURNED", item_id=iid, locker_id=locker_id,
                                tag=tag, return_event_id=return_event_id, added=added,
-                               category=item.get("category"))
+                               category=item.get("category"),
+                               recall_id=recall_id,
+                               recall_quarantined=bool(recall_id))
             return {"ok": True, "item_id": iid, "location": locker_id,
-                    "category": item.get("category"), "added": added}
+                    "category": item.get("category"), "added": added,
+                    "recall_id": recall_id,
+                    "recall_quarantined": bool(recall_id)}
+
+    # ------------------------------------------------------------- recall hooks
+    def apply_recall_registration(self, item_id: str, recall_id: str,
+                                  reason: str) -> Dict[str, Any]:
+        """Apply a recall to the stock/transport ledger atomically.
+
+        * stamps the item with the open recall id (planner/walk-in filters use
+          the marker);
+        * removes the item from every SCHEDULED (un-departed) trip's planned
+          load; departed manifests are untouched (fixed receipt requirements);
+        * an in-cabinet (IN_STOCK) item is taken into RECALL_INSPECT at once;
+        * runs the existing acceptance-order protection replan so affected
+          reservations are adjusted by the same rules as trip cancellation.
+        """
+        with self._lock:
+            item = self._state["items"].get(item_id)
+            item_state = item.get("state") if item else None
+            location = item.get("location") if item else None
+            removed_from_trips: List[str] = []
+            for trip in self._state["trips"].values():
+                if trip.get("status") == T_SCHEDULED and item_id in \
+                        (trip.get("planned_load") or []):
+                    trip["planned_load"] = [
+                        x for x in trip["planned_load"] if x != item_id
+                    ]
+                    removed_from_trips.append(trip["trip_id"])
+
+            if item is not None:
+                item["recall_id"] = recall_id
+                item["recall_reason"] = reason
+                item["recalled_at"] = self.clock.now()
+                if item.get("state") == I_STOCK and item.get("location") in p.LOCKER_IDS:
+                    item["state"] = I_RECALL_INSPECT
+                    item_state = I_RECALL_INSPECT
+                    location = item["location"]
+                self._persist()
+
+            replan = self._reprotect_locked("recall_item_recalled")
+            self._record_event(
+                "RECALL_APPLIED", recall_id=recall_id, item_id=item_id,
+                reason=reason, item_state=item_state, location=location,
+                removed_from_trips=removed_from_trips,
+                kept_order_ids=replan.get("kept_order_ids"),
+                unfulfillable=[u["order_id"] for u in replan.get("unfulfillable", [])],
+            )
+            return {"ok": True, "item_id": item_id, "item_state": item_state,
+                    "location": location,
+                    "removed_from_trips": removed_from_trips, "replan": replan}
+
+    def complete_recall_repair(self, item_id: str, recall_id: str,
+                               locker_id: Optional[str] = None) -> Dict[str, Any]:
+        """Restore a recalled item to available stock after repair.
+
+        The caller (RecallService.complete_repair) has already enforced the
+        takeover gate; this is the atomic ledger transition and refuses to
+        clear a marker that belongs to another/later recall or an item that
+        is not actually in recall inspection.
+        """
+        with self._lock:
+            item = self._state["items"].get(item_id)
+            if item is None:
+                return {"ok": False, "reason": p.UNKNOWN_ITEM, "item_id": item_id}
+            if item.get("recall_id") != recall_id:
+                return {"ok": False, "reason": p.RECALL_NOT_TAKEN_OVER,
+                        "item_id": item_id,
+                        "current_recall_id": item.get("recall_id")}
+            if item.get("state") != I_RECALL_INSPECT \
+                    or item.get("location") not in p.LOCKER_IDS:
+                return {"ok": False, "reason": p.RECALL_NOT_TAKEN_OVER,
+                        "item_id": item_id, "state": item.get("state"),
+                        "location": item.get("location")}
+            restored_locker = item["location"]
+            if locker_id is not None and locker_id != restored_locker:
+                return {"ok": False, "reason": p.RECALL_BAD_LOCKER,
+                        "item_id": item_id, "inspect_locker": restored_locker,
+                        "requested_locker": locker_id}
+            item["state"] = I_STOCK
+            item["location"] = restored_locker
+            item["trip_id"] = None
+            item["hold"] = None
+            item["held_tag"] = None
+            item["recall_id"] = None
+            item.pop("recall_reason", None)
+            item["repaired_at"] = self.clock.now()
+            self._persist()
+            self._record_event("RECALL_REPAIRED", recall_id=recall_id,
+                               item_id=item_id, restored_locker=restored_locker)
+            return {"ok": True, "item_id": item_id,
+                    "state": I_STOCK, "restored_locker": restored_locker}
+
+    def recall_replace_commit(self, category: str, locker_id: str, tag: str,
+                             recall_id: str, old_item_id: str) -> Dict[str, Any]:
+        """Atomic recall replacement hand-over at one cabinet.
+
+        Selects the lexicographically smallest same-category item that is
+        really IN_STOCK at ``locker_id`` and whose removal still permits a
+        feasible arrangement for every ACTIVE reservation (same preservation
+        rule as the walk-in gate).  On success the replacement item is committed
+        OUT to ``tag`` (no Verifier claim: the original weekly tag was already
+        claimed by the original borrowing and replacement adds no
+        qualification) and the faulty ``old_item_id`` is quarantined at this
+        cabinet.  On failure no state changes.
+        """
+        with self._lock:
+            if locker_id not in p.LOCKER_IDS:
+                return {"ok": False, "reason": p.UNKNOWN_LOCKER, "locker_id": locker_id}
+            if not isinstance(category, str) or not category.strip():
+                return {"ok": False, "reason": p.RECALL_ITEM_UNCATEGORIZED}
+            category = category.strip()
+
+            old = self._state["items"].get(old_item_id)
+            if old is None or old.get("recall_id") != recall_id:
+                return {"ok": False, "reason": p.RECALL_ITEM_NOT_RECALLED,
+                        "item_id": old_item_id, "recall_id": recall_id}
+
+            candidates = sorted(
+                (iid for iid, it in self._state["items"].items()
+                 if it.get("state") == I_STOCK
+                 and it.get("location") == locker_id
+                 and it.get("category") == category
+                 and not it.get("recall_id")
+                 and iid != old_item_id),
+            )
+            if not candidates:
+                return {"ok": False, "reason": p.RECALL_REPLACEMENT_UNAVAILABLE,
+                        "locker_id": locker_id, "category": category,
+                        "candidates": [],
+                        "detail": "该柜没有同品类、实有且可用的替换实物；借用与实物状态维持原样"}
+
+            active = [o for o in self._state["orders"].values()
+                      if o["status"] == O_ACTIVE]
+            now_slot = int(self._state["current_slot"])
+            chosen: Optional[str] = None
+            chosen_sol: Optional[Dict[str, Any]] = None
+            for candidate in candidates:
+                trial_items = copy.deepcopy(self._state["items"])
+                trial_items[candidate]["state"] = I_OUT
+                trial_items[candidate]["location"] = None
+                sol = solve_arrangement(active, trial_items,
+                                        self._state["trips"], now_slot)
+                if sol["ok"]:
+                    chosen = candidate
+                    chosen_sol = sol
+                    break
+            if chosen is None or chosen_sol is None:
+                return {"ok": False, "reason": p.RECALL_REPLACEMENT_CONFLICT,
+                        "locker_id": locker_id, "category": category,
+                        "candidates": candidates,
+                        "detail": "取走任一合格件都会使某项有效预约无法兑现；状态维持原样"}
+
+            # Commit the surviving reservation arrangement after removal.
+            self._apply_arrangement_locked(
+                chosen_sol, [o["order_id"] for o in active])
+
+            new_item = self._state["items"][chosen]
+            new_item["state"] = I_OUT
+            new_item["location"] = None
+            new_item["trip_id"] = None
+            new_item["held_tag"] = tag
+            new_item["hold"] = {
+                "tag": tag, "via": "recall_replacement",
+                "recall_id": recall_id, "at_slot": now_slot,
+                "at": self.clock.now(), "locker_id": locker_id,
+            }
+
+            # The faulty item is physically handed back at THIS cabinet and
+            # enters recall inspection immediately.
+            old["state"] = I_RECALL_INSPECT
+            old["location"] = locker_id
+            old["trip_id"] = None
+            old["hold"] = None
+            old["held_tag"] = None
+
+            self._persist()
+            self._record_event(
+                "RECALL_REPLACEMENT_PICKED", recall_id=recall_id, tag=tag,
+                locker_id=locker_id, old_item_id=old_item_id,
+                new_item_id=chosen, category=category,
+                candidates=candidates,
+                preserved_orders=[o["order_id"] for o in active],
+                at_slot=now_slot,
+            )
+            return {
+                "ok": True, "item_id": chosen,
+                "category": new_item.get("category"),
+                "locker_id": locker_id,
+                "candidates": candidates,
+                "preserved_orders": [o["order_id"] for o in active],
+            }
 
     # ------------------------------------------------------------- week roll
     def rollover_week(self, request_id: Optional[str] = None,

@@ -110,6 +110,24 @@ ORDER_ALREADY_ACTIVE = "ORDER_ALREADY_ACTIVE"
 WALKIN_NO_STOCK = "WALKIN_NO_STOCK"
 WALKIN_RESERVATION_CONFLICT = "WALKIN_RESERVATION_CONFLICT"
 
+# ---- Recall by physical item id (按实物编号召回) reason codes ----
+RECALL_UNKNOWN_OP = "RECALL_UNKNOWN_OP"
+RECALL_INTERNAL_ERROR = "RECALL_INTERNAL_ERROR"
+RECALL_REASON_REQUIRED = "RECALL_REASON_REQUIRED"
+RECALL_ITEM_UNKNOWN = "RECALL_ITEM_UNKNOWN"
+RECALL_ITEM_UNCATEGORIZED = "RECALL_ITEM_UNCATEGORIZED"
+RECALL_OPEN_EXISTS = "RECALL_OPEN_EXISTS"
+UNKNOWN_RECALL = "UNKNOWN_RECALL"
+RECALL_CASE_CLOSED = "RECALL_CASE_CLOSED"
+RECALL_NOT_TAKEN_OVER = "RECALL_NOT_TAKEN_OVER"
+RECALL_BORROW_NOT_FOUND = "RECALL_BORROW_NOT_FOUND"
+RECALL_ITEM_NOT_CURRENT_DUE = "RECALL_ITEM_NOT_CURRENT_DUE"
+RECALL_ITEM_NOT_RECALLED = "RECALL_ITEM_NOT_RECALLED"
+RECALL_ITEM_BLOCKED = "RECALL_ITEM_BLOCKED"
+RECALL_REPLACEMENT_UNAVAILABLE = "RECALL_REPLACEMENT_UNAVAILABLE"
+RECALL_REPLACEMENT_CONFLICT = "RECALL_REPLACEMENT_CONFLICT"
+RECALL_BAD_LOCKER = "RECALL_BAD_LOCKER"
+
 
 def new_id(prefix: str, random_bytes: int = 16) -> str:
     """Return ``prefix`` + cryptographically random hex."""
@@ -221,6 +239,10 @@ LOCKER_EVENT_ALLOWED_KEYS = {
     "kind", "v", "event_id", "type", "locker_id", "week", "tag", "ts",
     "claim_id", "cred_id", "instrument_id", "slot_id", "borrow_locker", "sig",
     "original_instrument_id", "swap_deal_id", "reservation_id",
+    # Recall (按实物编号召回) era fields: RECALL_REPLACE handover events carry
+    # the recall number, the faulty item handed back and the client request id
+    # used for cabinet-level exactly-once replay.
+    "recall_id", "recalled_item_id", "request_id",
 }
 RECEIPT_ALLOWED_KEYS = {
     "kind", "v", "receipt_id", "locker_id", "week", "tag", "event_id",

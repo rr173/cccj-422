@@ -59,9 +59,10 @@ I_WITHDRAWN = "WITHDRAWN"
 I_SUPERSEDED = "SUPERSEDED"  # replaced by a re-registration
 I_RETURNED = "RETURNED"      # the underlying borrowing was returned
 I_EXPIRED = "EXPIRED"       # week rolled over
+I_RECALLED = "RECALLED"     # offered item was recalled and handed via replacement
 
 TERMINAL_INTENT_STATUSES = {
-    I_DEALT, I_WITHDRAWN, I_SUPERSEDED, I_RETURNED, I_EXPIRED,
+    I_DEALT, I_WITHDRAWN, I_SUPERSEDED, I_RETURNED, I_EXPIRED, I_RECALLED,
 }
 
 # Plan lifecycle
@@ -303,6 +304,10 @@ class ExchangeService:
         self.issuer_public_hex = issuer_public_hex
         self.clock = clock
         self.issuer = issuer
+        # Optional recall coordinator (duck-typed); recall blocking is driven
+        # by the catalog ``recall_id`` data marker so no lock-order callback is
+        # needed from inside this service's locked sections.
+        self.recall: Any = None
 
         self._lock = threading.RLock()
         self.state_path = self.dir / "exchange_state.json"
@@ -584,6 +589,15 @@ class ExchangeService:
                 return {"ok": False, "reason": p.ITEM_NOT_REGISTERED,
                         "instrument_id": item_id}
 
+        # A recalled physical item has left the exchange pool: no new intent
+        # may offer it while the recall case is open (the catalog marker is
+        # cleared only when repair is confirmed).
+        catalog_rec = self._state["catalog"].get(item_id)
+        if catalog_rec is not None and catalog_rec.get("recall_id"):
+            return {"ok": False, "reason": p.RECALL_ITEM_BLOCKED,
+                    "instrument_id": item_id,
+                    "recall_id": catalog_rec.get("recall_id")}
+
         # One physical item can be offered by at most one live intent.
         for other_id, other in self._state["intents"].items():
             if (other["tag"] != tag
@@ -825,6 +839,15 @@ class ExchangeService:
                     continue
                 if self._catalog_category(intent["offer_item_id"]) is None:
                     skipped.append({"intent_id": iid, "reason": p.ITEM_NOT_REGISTERED})
+                    continue
+                offer_cat_rec = self._state["catalog"].get(intent["offer_item_id"])
+                if offer_cat_rec is not None and offer_cat_rec.get("recall_id"):
+                    skipped.append({
+                        "intent_id": iid,
+                        "reason": p.RECALL_ITEM_BLOCKED,
+                        "instrument_id": intent["offer_item_id"],
+                        "recall_id": offer_cat_rec.get("recall_id"),
+                    })
                     continue
 
                 vertices.append({
@@ -1120,6 +1143,217 @@ class ExchangeService:
                 "swap_deal_id": holding.get("last_deal_id"),
                 "invalidated_plans": invalidated,
             }
+
+    # ------------------------------------------------------- recall integration
+    def apply_recall_marker(self, item_id: str, recall_id: str,
+                            reason: str) -> Dict[str, Any]:
+        """Mark a registered item as recalled and kill rings containing it.
+
+        A pending ring is invalidated if the recalled physical item appears as
+        any member's give *or* receive item (the ring transfers that exact
+        physical object).  The existing cascade frees every other participant's
+        PENDING intent back to ACTIVE so they can re-register/match.  The
+        catalog data marker is the blocking point for new intents and matches;
+        this method never calls back into the recall service (lock ordering).
+        """
+        with self._lock:
+            cat = self._state["catalog"].get(item_id)
+            marker = False
+            if cat is not None:
+                cat["recall_id"] = recall_id
+                cat["recall_reason"] = reason
+                cat["recalled_at"] = self.clock.now()
+                marker = True
+
+            invalidated: List[Dict[str, Any]] = []
+            for plan in self._state["plans"].values():
+                if plan.get("status") != PLAN_PENDING:
+                    continue
+                contains = any(
+                    m.get("give_item_id") == item_id
+                    or m.get("receive_item_id") == item_id
+                    for m in plan["members"]
+                )
+                if contains:
+                    summary = self._invalidate_plan_locked(
+                        plan["plan_id"], "recall",
+                    )
+                    if summary:
+                        summary["recall_id"] = recall_id
+                        summary["item_id"] = item_id
+                        invalidated.append(summary)
+
+            # An ACTIVE intent currently offering the recalled item can never
+            # match while the marker is set (the match filter skips it); leave
+            # its status untouched so the holder's history is not rewritten and
+            # the return/replacement path can close or retire it exactly once.
+            self._persist()
+            self._record_event(
+                "RECALL_MARKED", recall_id=recall_id, item_id=item_id,
+                reason=reason, catalog_marker=marker,
+                invalidated_plans=[s["plan_id"] for s in invalidated],
+                freed_intent_ids=[
+                    iid for s in invalidated for iid in s.get("freed_intent_ids", [])
+                ],
+            )
+            return {"ok": True, "marker": marker,
+                    "invalidated_plans": invalidated}
+
+    def clear_recall_marker(self, item_id: str, recall_id: str) -> Dict[str, Any]:
+        """Clear the recall marker when repair is confirmed (idempotent-ish).
+
+        A stale/late repair for a different recall id never clears the marker
+        of a newer open case.
+        """
+        with self._lock:
+            cat = self._state["catalog"].get(item_id)
+            cleared = False
+            if cat is not None and cat.get("recall_id") == recall_id:
+                cat.pop("recall_id", None)
+                cat.pop("recall_reason", None)
+                cat.pop("recalled_at", None)
+                cleared = True
+                self._persist()
+                self._record_event("RECALL_MARKER_CLEARED", recall_id=recall_id,
+                                   item_id=item_id)
+            return {"ok": True, "cleared": cleared, "item_id": item_id}
+
+    def current_due_item(self, tag: str) -> Dict[str, Any]:
+        """Return the physical item this borrowing currently owes.
+
+        Prefers the exchange holding (created at intent registration or
+        lazily from the Issuer ledger) so settled swaps and recall
+        replacements are honoured by the actually received item.
+        """
+        with self._lock:
+            holding = self._state["holdings"].get(tag)
+            if holding is not None:
+                return {
+                    "ok": True,
+                    "item_id": holding.get("item_id"),
+                    "category": holding.get("category"),
+                    "status": holding.get("status"),
+                    "original_item_id": holding.get("original_item_id"),
+                    "last_deal_id": holding.get("last_deal_id"),
+                }
+            if self.issuer is not None:
+                rec = self.issuer.get_record(tag)
+                if rec is None:
+                    return {"ok": False, "reason": p.NO_BORROW_RECORD}
+                item_id = rec["borrow_event"].get("instrument_id")
+                return {"ok": True, "item_id": item_id,
+                        "category": self._catalog_category(item_id),
+                        "status": rec.get("state"),
+                        "original_item_id": item_id}
+            return {"ok": False, "reason": p.NO_BORROW_RECORD}
+
+    def get_holding(self, tag: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            h = self._state["holdings"].get(tag)
+            return copy.deepcopy(h) if h is not None else None
+
+    def tag_history(self, tag: str) -> List[Dict[str, Any]]:
+        """Settled-swap history for one anonymous tag (student projection)."""
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            for plan in self._state["plans"].values():
+                if plan.get("status") != PLAN_SETTLED:
+                    continue
+                settlement = plan.get("settlement") or {}
+                for tr in settlement.get("transfers", []):
+                    if tr.get("tag") == tag:
+                        out.append({
+                            "action": "SWAP_SETTLED",
+                            "at": plan.get("settled_at"),
+                            "deal_id": plan.get("deal_id"),
+                            "plan_id": plan.get("plan_id"),
+                            "given_item_id": tr.get("given_item_id"),
+                            "received_item_id": tr.get("received_item_id"),
+                        })
+        return out
+
+    def apply_recall_replacement(self, tag: str, old_item_id: str,
+                                 new_item_id: str, recall_id: str,
+                                 category: Optional[str] = None) -> Dict[str, Any]:
+        """Move a borrowing's due item to the recall replacement.
+
+        The original pickup id and every settled-swap deal remain in the
+        holding/plan history; only the current due pointer moves.  The tag's
+        live intent offering the recalled item is retired as RECALLED so the
+        student can register an intent for the new item under the existing
+        rules.  No RETURN event / receipt / money movement is created here.
+        """
+        with self._lock:
+            holding = self._state["holdings"].get(tag)
+            if holding is None:
+                # A plain pilot borrow (walk-in / reserved pickup) may never
+                # have created an exchange holding; materialise it from the
+                # immutable Issuer anonymous ledger exactly like accept_return
+                # and intent registration do.
+                if self.issuer is None:
+                    return {"ok": False, "reason": p.NO_BORROW_RECORD}
+                rec = self.issuer.get_record(tag)
+                if rec is None:
+                    return {"ok": False, "reason": p.NO_BORROW_RECORD}
+                original_item = rec["borrow_event"].get("instrument_id")
+                original_category = self._catalog_category(original_item)
+                holding = {
+                    "tag": tag,
+                    "week": int(rec.get("week", self.clock.week)),
+                    "item_id": original_item,
+                    "category": original_category,
+                    "origin": "borrow",
+                    "original_item_id": original_item,
+                    "original_category": original_category,
+                    "status": "HELD",
+                    "last_deal_id": None,
+                    "returned_at": None,
+                    "updated_at": self.clock.now(),
+                }
+                self._state["holdings"][tag] = holding
+            if holding.get("status") != "HELD" or holding.get("item_id") != old_item_id:
+                return {"ok": False, "reason": p.RECALL_ITEM_NOT_CURRENT_DUE,
+                        "expected_item_id": holding.get("item_id"),
+                        "presented_item_id": old_item_id,
+                        "holding_status": holding.get("status")}
+
+            now = self.clock.now()
+            chain = holding.setdefault("due_chain", [])
+            chain.append({
+                "at": now, "kind": "recall_replacement", "recall_id": recall_id,
+                "from_item_id": old_item_id, "to_item_id": new_item_id,
+            })
+            holding["item_id"] = new_item_id
+            holding["category"] = category or self._catalog_category(new_item_id) \
+                or holding.get("category")
+            holding["origin"] = "recall_replacement"
+            holding["last_recall_id"] = recall_id
+            holding["status"] = "HELD"
+            holding["updated_at"] = now
+
+            retired_intent_id: Optional[str] = None
+            intent = self._current_intent(tag)
+            if intent is not None and intent.get("offer_item_id") == old_item_id \
+                    and intent["status"] in (I_ACTIVE, I_PENDING):
+                if intent["status"] == I_PENDING and intent.get("ring_id"):
+                    self._invalidate_plan_locked(
+                        intent["ring_id"], "recall_replacement", by_tag=tag,
+                    )
+                intent["status"] = I_RECALLED
+                intent["ring_id"] = None
+                intent["updated_at"] = now
+                retired_intent_id = intent["intent_id"]
+
+            self._persist()
+            self._record_event(
+                "RECALL_REPLACEMENT_APPLIED", recall_id=recall_id, tag=tag,
+                old_item_id=old_item_id, new_item_id=new_item_id,
+                retired_intent_id=retired_intent_id,
+            )
+            return {"ok": True, "tag": tag, "old_item_id": old_item_id,
+                    "new_item_id": new_item_id,
+                    "original_item_id": holding.get("original_item_id"),
+                    "retired_intent_id": retired_intent_id}
 
     # ------------------------------------------------------------- week roll
     def rollover_week(self, request_id: Optional[str] = None,

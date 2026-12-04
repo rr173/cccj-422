@@ -205,3 +205,55 @@ class Student:
         return locker.borrow(
             cred, self.world.verifier, self.world.issuer, category=category,
         )
+
+    # -------------------------------------------------------------- recall
+    def recall_call(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Direct call to the recall backend's unified ``call`` entry."""
+        return self.world.recall.call(request)
+
+    def recall_query(self, credential: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Query whether THIS credential currently holds a recalled item.
+
+        Works with the original credential from any week (even after week
+        rollover or revocation for new issuance); only the Issuer signature is
+        checked by the recall service.
+        """
+        return self.world.recall.call({
+            "op": "student_query",
+            "credential": self._exchange_credential(credential),
+        })
+
+    def register_recall(self, item_id: str, reason: str,
+                         request_id: str) -> Dict[str, Any]:
+        """School-side convenience (usually called by the teller/school script)."""
+        return self.world.recall.call({
+            "op": "register_recall",
+            "request_id": request_id,
+            "item_id": item_id,
+            "reason": reason,
+        })
+
+    def recall_case(self, recall_id: str) -> Dict[str, Any]:
+        return self.world.recall.call({"op": "get_case", "recall_id": recall_id})
+
+    def complete_recall_repair(self, recall_id: str,
+                                request_id: str) -> Dict[str, Any]:
+        """Teller confirms repair after the item was taken into a cabinet."""
+        return self.world.recall.call({
+            "op": "complete_repair",
+            "request_id": request_id,
+            "recall_id": recall_id,
+        })
+
+    def recall_replace_at(self, locker: Any, presented_item_id: str,
+                           request_id: str,
+                           credential: Optional[Dict[str, Any]] = None,
+                           recall_id: Optional[str] = None) -> Dict[str, Any]:
+        """Hand the recalled faulty item to a pilot cabinet and take a same
+        category available replacement (换发).  Goes through the cabinet endpoint
+        so the signed RECALL_REPLACE WAL fact is written and reconciled."""
+        cred = self._exchange_credential(credential)
+        return locker.recall_replace(
+            cred, self.world.issuer, presented_item_id,
+            request_id=request_id, recall_id=recall_id,
+        )

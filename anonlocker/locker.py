@@ -39,7 +39,7 @@ class Locker:
                  issuer_public_hex: str, verifier_public_hex: str,
                  clock: Any, link: Optional[SimLink] = None,
                  slot_count: int = 10, exchange: Any = None,
-                 reservation: Any = None):
+                 reservation: Any = None, recall: Any = None):
         self.locker_id = locker_id
         self.dir = Path(state_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -57,6 +57,9 @@ class Locker:
         # (or this locker is not reservation-enabled) borrow/return keep the
         # legacy behaviour exactly.
         self.reservation = reservation
+        # Optional recall-by-item service; the recall replacement endpoint is
+        # the cabinet-side hand-over that writes the signed RECALL_REPLACE WAL.
+        self.recall = recall
         self._lock = threading.RLock()
 
         self.wal_path = self.dir / "wal.jsonl"
@@ -68,6 +71,9 @@ class Locker:
         self.return_idem = IdempotencyStore(self.dir / "return_requests.json", clock)
         # Request-id ledger for reservation pickups (exactly-once 开柜/领用).
         self.pickup_idem = IdempotencyStore(self.dir / "pickup_requests.json", clock)
+        # Request-id ledger for recall replacements (exactly-once 换发交割).
+        self.recall_replace_idem = IdempotencyStore(
+            self.dir / "recall_replace_requests.json", clock)
 
         # Persist the key so a restart can reconstruct the same locker identity.
         atomic_write_json(self.key_path, {"locker_id": locker_id, "seed_hex": key.seed_hex})
@@ -631,6 +637,154 @@ class Locker:
             "delivery": flush,
             "exchange": exchange_verdict,
             "reservation_return": reservation_return,
+        }
+
+    # ------------------------------------------------- recall replacement (换发)
+    def recall_replace(self, credential: Dict[str, Any], issuer: Any,
+                       presented_item_id: Optional[str],
+                       request_id: Optional[str] = None,
+                       recall_id: Optional[str] = None) -> Dict[str, Any]:
+        """Teller-at-cabinet recall replacement (换发).
+
+        The student hands back the recalled faulty item which must be the
+        physical item the borrowing currently owes (swap/replacement aware);
+        the recall core chooses and commits a same-category available
+        replacement preserving all active reservations, moves the borrowing's
+        due pointer and quarantines the faulty item at THIS cabinet.  This
+        endpoint then records a signed ``RECALL_REPLACE`` WAL event (the
+        cabinet hand-over fact, delivered to the Issuer like BORROW/RETURN)
+        and marks the replacement slot taken.  No Verifier claim, no return
+        receipt and no money movement happen here: the original borrowing is
+        later settled by the ordinary return flow and its one refund.
+
+        Request-id idempotent via ``recall_replace_requests.json``: same id +
+        same content returns the original result; same id changed content is
+        rejected.  A durable WAL event with the same cabinet request id also
+        provides crash recovery before the idempotency record was written.
+        """
+        cred = open_seal(credential, self.issuer_public_hex)
+        if cred is None or cred.get("kind") != "anon_credential":
+            return {"ok": False, "reason": p.BAD_CREDENTIAL}
+        if isinstance(presented_item_id, str):
+            presented_item_id = presented_item_id.strip()
+        content = {
+            "credential": credential,
+            "presented_item_id": presented_item_id,
+            "recall_id": recall_id,
+        }
+        try:
+            if request_id:
+                result, replayed = self.recall_replace_idem.call(
+                    request_id, "recall_replace", content,
+                    lambda: self._recall_replace_once(
+                        cred, credential, issuer, presented_item_id,
+                        recall_id, request_id),
+                )
+                if isinstance(result, dict):
+                    result = dict(result)
+                    result["replayed"] = replayed
+                return result
+            return self._recall_replace_once(
+                cred, credential, issuer, presented_item_id, recall_id, None)
+        except RequestConflict as exc:
+            return {"ok": False, "reason": p.REQUEST_ID_CONFLICT,
+                    "detail": str(exc)}
+
+    def _recall_replace_once(self, cred: Dict[str, Any],
+                             credential: Dict[str, Any], issuer: Any,
+                             presented_item_id: Optional[str],
+                             recall_id_hint: Optional[str],
+                             request_id: Optional[str]) -> Dict[str, Any]:
+        if self.recall is None:
+            return {"ok": False, "reason": p.BAD_REQUEST,
+                    "detail": "recall service not attached to this locker"}
+
+        # Crash/retry recovery window: the hand-over WAL fact may already be
+        # durable while the idempotency response/record was lost.
+        if request_id:
+            for body in self.wal_bodies():
+                if body.get("type") == "RECALL_REPLACE" \
+                        and body.get("request_id") == request_id:
+                    return {
+                        "ok": True,
+                        "replaced": True,
+                        "recovered_from_wal": True,
+                        "simulated_door": "RECALL REPLACEMENT HANDOVER "
+                                          "(simulation only; recovered)",
+                        "locker_id": self.locker_id,
+                        "tag": body.get("tag"),
+                        "week": body.get("week"),
+                        "recall_id": body.get("recall_id"),
+                        "returned_item_id": body.get("recalled_item_id"),
+                        "replacement_item_id": body.get("instrument_id"),
+                        "event_id": body.get("event_id"),
+                    }
+
+        if recall_id_hint:
+            case_view = self.recall.get_case(recall_id_hint)
+            if not case_view.get("ok") \
+                    or case_view["recall"].get("item_id") != presented_item_id \
+                    or case_view["recall"].get("status") != "OPEN":
+                return {"ok": False, "reason": p.RECALL_ITEM_NOT_RECALLED,
+                        "recall_id": recall_id_hint,
+                        "presented_item_id": presented_item_id}
+
+        verdict = self.recall.replace_issue_once(
+            credential, self.locker_id, presented_item_id)
+        if not verdict.get("ok"):
+            return verdict
+
+        rc_id = verdict["recall_id"]
+        old_id = verdict["returned_item_id"]
+        new_id = verdict["replacement_item_id"]
+        tag = verdict["tag"]
+
+        # Mark the simulated cabinet slot holding the delivered replacement.
+        # There is deliberately NO Verifier claim: the original weekly tag was
+        # already claimed at the original borrowing and replacement grants no
+        # new weekly qualification.
+        slot = self._assign_specific_instrument(
+            new_id, tag, None, cred.get("cred_id"))
+
+        event_body = p.locker_event_body(
+            event_type="RECALL_REPLACE",
+            locker_id=self.locker_id,
+            week=cred["week"],
+            tag=tag,
+            ts=self.clock.now(),
+            cred_id=cred.get("cred_id"),
+            instrument_id=new_id,
+            slot_id=slot["slot_id"],
+            recall_id=rc_id,
+            recalled_item_id=old_id,
+            request_id=request_id,
+        )
+        event_envelope = self._emit(event_body)
+        flush = self.flush_outbox(issuer)
+
+        return {
+            "ok": True,
+            "replaced": True,
+            "simulated_door": "RECALL REPLACEMENT HANDED OVER "
+                              "(simulation only; no real hardware)",
+            "locker_id": self.locker_id,
+            "tag": tag,
+            "week": cred["week"],
+            "cred_id": cred.get("cred_id"),
+            "recall_id": rc_id,
+            "returned_item_id": old_id,
+            "replacement_item_id": new_id,
+            "category": verdict.get("category"),
+            "event_id": event_body["event_id"],
+            "slot_id": slot["slot_id"],
+            "receipt": None,
+            "refund_receipt": None,
+            "deposit_settled": False,
+            "no_new_qualification": True,
+            "preserved_orders": verdict.get("preserved_orders", []),
+            "candidates": verdict.get("candidates", []),
+            "delivery": flush,
+            "recall": verdict,
         }
 
     # ------------------------------------------------------------ reconciliation

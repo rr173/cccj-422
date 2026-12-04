@@ -70,7 +70,7 @@ def reservation_source_isolated() -> Tuple[bool, str]:
     tree = ast.parse(src)
     forbidden_modules = {
         "issuer", "locker", "payment", "audit", "world", "student",
-        "boundary", "exchange",
+        "boundary", "exchange", "recall",
     }
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -87,6 +87,37 @@ def reservation_source_isolated() -> Tuple[bool, str]:
                     if part in forbidden_modules:
                         return False, f"reservation imports {alias.name}"
     return True, "reservation imports only codec/storage/ed25519/idempotency/protocol"
+
+
+def recall_source_isolated() -> Tuple[bool, str]:
+    """Recall backend must stay a tag/item/recall-keyed coordinator.
+
+    It verifies credentials with the Issuer public key and drives the
+    issuer/exchange/reservation/locker parties only through duck-typed runtime
+    references; its source must not import identity/money/cabinet modules.
+    """
+    from . import recall as recall_module
+    src = Path(recall_module.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden_modules = {
+        "issuer", "locker", "payment", "audit", "world", "student",
+        "boundary", "exchange", "reservation", "verifier", "network",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("anonlocker."):
+                part = node.module.split(".")[1]
+                if part in forbidden_modules:
+                    return False, f"recall imports anonlocker.{part}"
+            elif node.level and node.module in forbidden_modules:
+                return False, f"recall imports relative .{node.module}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("anonlocker."):
+                    part = alias.name.split(".")[1]
+                    if part in forbidden_modules:
+                        return False, f"recall imports {alias.name}"
+    return True, "recall imports only codec/storage/ed25519/idempotency/protocol"
 
 
 def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
@@ -228,6 +259,36 @@ def inspect_boundary(world: Any) -> List[Dict[str, Any]]:
             "name": "预约备货源码不依赖发放处/付款/柜端/互换模块（仅验签发公钥）",
             "ok": ok_src,
             "detail": {"module_boundary": src_detail},
+        })
+
+    # 8. Recall service store is recall/item/tag-keyed with no identity or money
+    #    fields; its event log is signed by its own key and its source stays
+    #    isolated from issuer/locker/exchange/reservation/payment modules.
+    recall = getattr(world, "recall", None)
+    if recall is not None:
+        rc_hits = [
+            s for s in p.VERIFIER_STORE_FORBIDDEN_SUBSTRINGS
+            if any(s.encode() in f.read_bytes() for f in _all_files(recall.dir))
+        ]
+        checks.append({
+            "name": "召回服务磁盘存储不含 student_id/押金/支付令牌（仅 recall_id/实物/匿名 tag）",
+            "ok": not rc_hits,
+            "detail": {"forbidden_hits": rc_hits, "dir": str(recall.dir)},
+        })
+        bad_rc_events = [
+            b.get("event_id") for b in recall.event_bodies()
+            if b.get("kind") != "recall_event"
+        ]
+        checks.append({
+            "name": "召回服务事件日志全部为其密钥签名的 recall_event",
+            "ok": not bad_rc_events,
+            "detail": {"bad_events": bad_rc_events},
+        })
+        ok_rc_src, rc_detail = recall_source_isolated()
+        checks.append({
+            "name": "召回服务源码不依赖发放处/柜端/互换/预约/付款模块（仅公钥验签+鸭类型协作）",
+            "ok": ok_rc_src,
+            "detail": {"module_boundary": rc_detail},
         })
 
     return checks

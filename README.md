@@ -6,6 +6,7 @@
 
 - **排练中途的乐器互换入口**（二人对换 / 三人轮换，详见 [`docs/EXCHANGE.md`](docs/EXCHANGE.md)）：校方登记实物编号与品类，学生凭本周匿名凭据以手上实物报名、列愿换品类；后端在 ≤18 份意向中按「覆盖人数最多 → 登记序列最早 → 换入实物编号字典序最小」求互不重叠的 2/3 闭环；各环分环节凭凭据确认，末份确认与模拟换手同事务办成；撤回/重报/归还/换周使待确认方案失效并可再撮合；成交后按换到手的实物在开启互换的柜端走现有归还核对与本人回执退款；全链路请求号幂等、重启可重放、同号改内容拒绝。互换不新开柜、不收退押金、不向参与人泄露他人凭据/代号/身份。
 - **排练前的预约备货入口**（详见 [`docs/RESERVATION.md`](docs/RESERVATION.md)）：校方录入两柜在库实物编号/品类与本周车次（起讫柜、出发/计划到达时隙、共享车位）；学生凭仍可领用的本周凭据约定柜、品类与尚未开始的领用时隙，每张凭据同时仅一单；**只有能为全部新旧有效预约同时找到「实物编号+车次路由+车位」安排时才接新单**。规划器是确定性精确回溯（含时间扩展路由、同槽衔接、共享容量、已发车固定腿、逾期排除）；发车确认整份装载清单后实物离柜，目标柜单次收货后才能交付或转下一班；车次误点未发/出发前取消/已发车晚点改 ETA 均按新条件重备货，并按接单先后贪心保住可共同兑现的预约、其余标记无法兑现并告知；取消、凭据吊销、时隙过期释放预约但已发实物照常收货；约定时隙凭原周凭据走 Verifier 防双领与 WAL 核账领到指定实物，到件在途失败不耗周凭据；取消后可走现场领用且取走后其他预约仍可兑现；归还按实际编号入收件柜库存（含互换后实物）。全链路请求号幂等、服务/柜机重启可重放、待件与有效预约不丢，预约存储与学生视图继续遵守匿名边界。
+- **按实物编号召回入口**（本次新增，详见 [`docs/RECALL.md`](docs/RECALL.md)）：在同时启用互换与预约的 A/B 两柜、对已登记实物，校方可按编号+原因登记召回并查看案件进展；柜员看板把每件召回物的下一步处置派生为**在柜→待检柜、在途→已发车次+目的柜、已发学生→待收回**（去向按互换实际到手持仓/预约库存车次/柜端 WAL 权威解析）。召回生效即令该件退出备货规划、现场领用与互换：未发车清单移除该件并按既有接单顺序保护规则重排预约，包含该件的待确认互换环失效、其他参与人释放后可再报名；已发车清单与收货要求原样保留，目标柜实际收下时该件直达待检；已领件可正常归还结清原借用、实物在收件柜待检；**只有实际接管到柜后**柜员才能用该次召回编号确认检修完成、让该件在该柜恢复可用，同一实物此后可再次召回。学生凭**原借用凭据**（跨周/已被吊销对新领用失效也可）查询手上召回件与原因并交回；也可在任一试点柜办理**换发**：核对交回的是该借用当前应还且正在召回的编号（已成交互换以实际换到手为准），交付同品类、本柜实有可用、取走后仍能兑现全部有效预约的**编号字典序最小**件；无合格件时状态原样、可另走普通归还。换发不新增资格、不结押金、不出退款回执，原借用改为欠还新实物，之后仍持原凭据按当前编号归还、只结算原借用的一次退款，原领取与互换历史全保留。召回/开柜/互换交割/发车收货/换发/归还按服务锁与线性化点给出一致顺序；请求号幂等、重启重放、同号改内容拒绝、旧动作补报不覆盖后续交接/检修。后端统一入口 `RecallService.call` + 柜端 `Locker.recall_replace`，附 `run_recall_demo.py`（5 章 83 项检查）与 `tests/test_recall.py`（31 例）。
 
 ## 快速运行
 
@@ -23,12 +24,18 @@ python3 run_exchange_demo.py
 # 含互换的实际编号归还、重启幂等、匿名边界）
 python3 run_reservation_demo.py
 
-# 完整测试套件（131 个 unittest 用例：原 29 个 + 互换 43 个 + 预约 59 个，
-# 含 120 组规划器随机对暴力预言机、并发竞单/并发发车、重启重放、边界巡检、
-# 两个演示子进程、RFC 向量、OpenSSL 互验）
+# ★ 按实物编号召回端到端演示（83 项检查，分 5 章独立世界：三种去向看板、
+# 未发车清单/预约保护与待确认互换失效再报名、收货直达待检/检修/再召回、
+# 跨周旧凭据查询归还、柜上换发字典序最小+保预约+原押金一次退款、
+# 离线开柜核账/重启重放/补报不覆盖/并发裁决/边界巡检）
+python3 run_recall_demo.py
+
+# 完整测试套件（162 个 unittest 用例：原 29 个 + 互换 43 个 + 预约 59 个
+# + 召回 31 个，含 120 组规划器随机对暴力预言机、并发竞单/并发发车/并发召回、
+# 重启重放、边界巡检、四个演示子进程、RFC 向量、OpenSSL 互验）
 python3 run_tests.py
 # 或： python3 -m unittest discover -s tests -v
-# 只跑预约用例： python3 -m unittest tests.test_reservation -v
+# 只跑召回用例： python3 -m unittest tests.test_recall -v
 # 隔离模式同样可跑（证明不依赖任何 site-packages）
 python3 -I run_tests.py
 ```
@@ -42,16 +49,19 @@ python3 -I run_tests.py
 ├── run_demo.py              # 中文端到端叙事演示 + 50 项不变量检查（原借用流程）
 ├── run_exchange_demo.py     # 互换（二人/三人）端到端叙事演示 + 80 项检查
 ├── run_reservation_demo.py  # ★ 预约备货端到端叙事演示 + 80 项检查（7 章独立世界）
-├── run_tests.py             # unittest 入口（discover tests/test_*.py，共 131 例）
+├── run_recall_demo.py       # ★ 按实物编号召回端到端叙事演示 + 83 项检查（5 章独立世界）
+├── run_tests.py             # unittest 入口（discover tests/test_*.py，共 162 例）
 ├── requirements.txt         # 无第三方依赖说明
-├── Makefile                 # make demo / exchange-demo / reservation-demo / test
+├── Makefile                 # make demo / exchange-demo / reservation-demo / recall-demo / test
 ├── README.md                # 本文件（含需求追溯矩阵）
 ├── docs/
 │   ├── TRUST_BOUNDARY.md    # ★ 自定义信任边界：付款/核验/柜端/发放处 各见哪些字段
 │   ├── PROTOCOL.md          # 协议、消息格式、状态机、并发/崩溃论证、威胁模型
 │   ├── EXCHANGE.md          # 互换协议、后端入口/报文目录、撮合裁决、幂等与线性化、用法
-│   └── RESERVATION.md       # ★ 预约备货协议：时隙/库存/车次状态机、精确规划器、
-│                            #   接单准入、贪心保护、发车收货、领用/现场/归还、重启与测试地图
+│   ├── RESERVATION.md       # ★ 预约备货协议：时隙/库存/车次状态机、精确规划器、
+│   │                        #   接单准入、贪心保护、发车收货、领用/现场/归还、重启与测试地图
+│   └── RECALL.md            # ★ 按实物编号召回协议：案件/去向派生、联动级联与保护、
+│                            #   接管检修闸门、跨周查询、柜上换发算法、重叠顺序/崩溃与测试地图
 ├── anonlocker/              # 模拟系统包
 │   ├── ed25519.py          # RFC 8032 Ed25519（纯 stdlib，测试内嵌官方向量）
 │   ├── codec.py             # 规范化 JSON + 签名信封 seal/open_seal
@@ -65,23 +75,36 @@ python3 -I run_tests.py
 │   ├── verifier.py          # 在线校验服务：验签、吊销纪元、tag 原子 CAS 防双领
 │   ├── locker.py            # 取货柜 A/B：WAL、模拟开柜、outbox、归还回执、重启核账；
 │   │                        #   互换归还核对；★ reserved_pickup 预约领用（请求号幂等+WAL恢复）、
-│   │                        #   borrow(category=) 现场备货门、归还按实际编号入预约库存
+│   │                        #   borrow(category=) 现场备货门、归还按实际编号入预约库存；
+│   │                        #   ★ recall_replace 召回换发（签名 RECALL_REPLACE WAL+柜端幂等）
 │   ├── exchange.py          # 互换后端：目录/意向/确定性 2-3 环撮合 DP/分环确认/
-│   │                        #   末份确认即换手交割/四类失效级联/归还核对/换周/统一 call 入口
+│   │                        #   末份确认即换手交割/四类失效级联/归还核对/换周/统一 call 入口；
+│   │                        #   ★ 召回目录标记、含件待确认环失效、换发持仓改向
 │   ├── reservation.py      # ★ 预约备货后端：库存/车次/时隙钟、solve_arrangement 精确规划
 │   │                        #   （时间扩展路由+共享容量+回溯+随机 oracle 对拍）、接单全局准入、
 │   │                        #   发车/收货/ETA/取消状态机、接单顺序贪心保护与告知、
-│   │                        #   领用准备-完成-释放、现场门、归还入库、重启对账、统一 call 入口
-│   ├── student.py           # 学生端钱包/流程编排（互换 + ★ 预约下单/取消/查询/按约领用/现场）
+│   │                        #   领用准备-完成-释放、现场门、归还入库、重启对账、统一 call 入口；
+│   │                        #   ★ RECALL_INSPECT 状态/recall_id 标记、清单移除重排、
+│   │                        #     收货/归还直达待检、检修恢复、recall_replace_commit 换发裁决
+│   ├── recall.py           # ★ 按实物编号召回后端：RecallCase 状态机、三种去向权威派生
+│   │                        #   （在柜待检/在途车次目的柜/学生待收回，互换实际到手优先）、
+│   │                        #   登记联动编排（互换环失效+预约保护重排）、接管检修闸门、
+│   │                        #   学生跨周/吊销私有查询、换发事务核心、幂等台账/重启核账、统一 call
+│   ├── student.py           # 学生端钱包/流程编排（互换 + ★ 预约下单/取消/查询/按约领用/现场
+│   │                        #   + ★ 召回查询/柜上换发/检修确认）
 │   ├── network.py            # 模拟链路（可掉线/注入失败）
 │   ├── audit.py             # 三方核账 cross_audit
-│   ├── boundary.py          # 信任边界可执行巡检 inspect_boundary（含互换/预约存储面与源码隔离）
-│   └── world.py             # 装配世界：独立密钥与独立状态目录（★ enable/restart_reservation）
+│   ├── boundary.py          # 信任边界可执行巡检 inspect_boundary（含互换/预约/召回存储面与源码隔离）
+│   └── world.py             # 装配世界：独立密钥与独立状态目录（★ enable/restart_reservation/
+│                            #   restart_exchange/restart_recall 与柜机挂钩重连）
 └── tests/
     ├── test_system.py       # 原 29 个端到端/单元测试
     ├── test_exchange.py     # 互换 43 个测试（撮合预言机、并发、重启、交错顺序、边界）
-    └── test_reservation.py  # ★ 预约 59 个测试（规划器 oracle、准入/保护/车次/领用/
+    ├── test_reservation.py  # ★ 预约 59 个测试（规划器 oracle、准入/保护/车次/领用/
                              #   现场/互换归还联动/取消吊销/重启幂等/并发/边界/演示子进程）
+    └── test_recall.py       # ★ 召回 31 个测试（三去向看板、清单/预约/互换级联保护、
+                             #   收货待检/检修/再召回、跨周吊销查询归还、换发字典序/保预约/
+                             #   一次退款/历史保留、重启重放/离线核账/补报不覆盖/并发/边界/演示）
 ```
 
 ## 角色与核心思路（一句话版）
@@ -172,6 +195,36 @@ python3 -I run_tests.py
 | 柜机或备货服务重启、响应丢失后重试同一笔业务不能再次搬运/开柜/入库；待到件与有效预约不丢 | 预约状态/事件/请求号全部原子持久化；`ReservationService.restart`、`World.restart_reservation/locker`；柜端 `pickup_requests.json` 幂等 + WAL 恢复分支 + `reconcile_with_lockers` | `test_pickup_request_replay_opens_once`、`test_restart_both_services_then_replay_pickup`、`TestBoundaryAndDemo.test_demo_script...`；隔离模式 131 例全绿 |
 | 继续使用模拟柜机和现有匿名边界；预约人只看自己订单；柜端不收学生身份；付款端不能枚举匿名预约或借用 | 预约存储仅 tag/编号/时隙且磁盘禁词扫描；逐人投影；`boundary.inspect_boundary` 新增预约三项检查与源码隔离；Payment 不变且无枚举 API | `test_student_views_are_private_projections`、`test_reservation_store_has_no_identity_surface`、`test_full_world_passes_boundary_inspection`；原 `TestPaymentBoundaryAndRefund` 全绿 |
 | 提供后端调用入口与可复跑测试 | `ReservationService.call` 16 个 op 的 HTTP 同构入口（`docs/RESERVATION.md` §3 目录）；`run_reservation_demo.py`（80 检查）；`tests/test_reservation.py`（59 例）；`make reservation-demo` / `python3 run_tests.py` | 本矩阵全部用例 + `TestBoundaryAndDemo.test_demo_script_exits_zero_and_prints_success` |
+
+## 召回功能（本次新增）：需求 → 实现 → 测试 追溯矩阵
+
+完整协议/报文/状态机/并发论证见 [`docs/RECALL.md`](docs/RECALL.md)；后端统一入口为
+`RecallService.call({"op": ..., "request_id": ...})`（`anonlocker/recall.py`），
+柜端换发入口为 `Locker.recall_replace(...)`。试点 = 两柜同时启用互换与预约，
+处理已登记实物。
+
+| 题目要求 | 实现位置 | 自动化验证 |
+|---|---|---|
+| 按实物编号+原因登记召回；校方可查看该案进展 | `RecallService.register_recall`（服务端生成 `recall-` 编号、原因必填、未知件/无品类拒绝）；`get_case/list_cases/board` 派生进展视图；`protocol` 召回原因码 | `TestRecallRegistration` 4 例、`TestDispositionAndBoard` 3 例；演示第 1 章 |
+| 柜员知道每件召回物下一步由谁处置：在柜显示待检柜、在途显示已发车次和目的柜、已发学生显示待收回 | `RecallService._disposition_locked` 权威派生（互换持仓→预约库存/车次→台账/WAL 兜底）；视图 `disposition.kind/label/locker_id/trip_id/destination/tag`；`board()` 三类计数与分组 | `test_in_cabinet_item_shows_inspection_cabinet`、`test_in_transit_item_shows_departed_trip_and_destination`、`test_issued_item_shows_awaiting_return_with_anonymous_tag`；演示第 1 章看板 |
+| 拿到故障乐器的学生能在柜上换一件继续用，仍按原借用归还和退款 | `Locker.recall_replace` → `RecallService._replace_issue_locked` → `ReservationService.recall_replace_commit`；换发后原凭据按新欠还编号走 `Locker.return_item` + `Payment.refund_for_return` | `TestRecallReplacement` 7 例（含后续归还只退一次、回执重放拒绝）；演示第 4 章主链路 |
+| 学生凭原借用凭据查询当前手上是否有召回件及原因；本周过去或凭据对新领用失效也能查询和交回 | `RecallService.student_query` 只验 Issuer 签名、不校验周/吊销；跨周/吊销用例；归还路径本就不查周/吊销 | `test_query_is_private_and_reports_reason`、`test_query_and_return_survive_week_rollover`、`test_query_and_return_survive_credential_revocation`；演示第 3 章 |
+| 已成交互换以实际换到手的实物为准 | 去向解析与换发核对优先 `ExchangeService.holdings[tag].item_id`（结算/换发改向）；`current_due_item` 同序 | `test_swap_actual_received_item_is_the_recall_target`（召回 Swap-X 实际持有人 Bob，回执保留原领 SWAP-Y+deal）；`test_pending_swap_ring...` |
+| 柜员办案与学生查询沿用现有匿名边界；学生只看自己的借用及处置结果；付款端只收本人原流程回执 | 召回存储仅 recall_id/item/tag/车次/柜号；`boundary` 第 8 项巡检 + `recall_source_isolated`；学生投影按 tag 关联；Payment 零改动、换发不产生回执 | `test_query_is_private...`（他人无召回）、`test_boundary_inspection_and_source_isolation_with_activity`、既有 `TestPaymentBoundaryAndRefund` 全绿；演示第 5 章边界巡检 |
+| 召回生效后该件退出备货、现场领用和互换 | 预约项盖 `recall_id` 且在柜即 `RECALL_INSPECT`；规划器跳过标记件；walkin 候选只取 IN_STOCK；互换目录标记阻断新意向与撮合 | `test_recalled_cabinet_item_leaves_walkin_pool...`、`test_recalled_intransit_item_excluded_from_new_planning`、`test_recall_blocks_new_exchange_intent`、撮合 skipped 断言 |
+| 受影响未发车清单和预约按现有接单顺序保护规则调整；包含该件的待确认互换失效；其他参与人可再报名 | `ReservationService.apply_recall_registration` 移除 SCHEDULED planned_load 后调 `_reprotect_locked`；`ExchangeService.apply_recall_marker` 复用 `_invalidate_plan_locked(reason="recall")` 释放全部成员意向 | `test_scheduled_list_adjustment_and_acceptance_order_protection`（早单改配存活、晚单 UNFULFILLABLE 告知）、`test_pending_swap_ring_with_recalled_item_invalidates_and_others_rejoin`（小博与新伙伴再成交）；演示第 2 章 |
+| 已发车清单保留实物和原有收货要求；目标柜实际收下时该件直接待检 | `_receive_locked` 不改 DEPARTED manifest；带标记实收件置 `RECALL_INSPECT@destination` 并回 `recall_quarantined`；mismatch 仍拒绝 | `test_receipt_of_recalled_shipment_goes_directly_to_inspection`、`test_receipt_mismatch_rules_still_apply...` |
+| 已领件可正常交回并结清原借用，实物在收件柜待检 | 原 `Locker._return_once` 流程不变；`accept_returned_item` 对召回标记件置 RECALL_INSPECT；RETURN 回执→Payment 退款 | `test_repair_before_takeover_rejected_then_return_takes_over`、跨周/吊销/互换用例中的归还退款 |
+| 只有实际接管到柜后，柜员才能用该次召回编号确认检修完成，该件在该柜恢复可用；同一实物此后可再次召回 | `complete_repair` 闸门（项状态 RECALL_INSPECT 且标记匹配）→ `complete_recall_repair` 恢复 IN_STOCK+清标记、`clear_recall_marker`、案件 CLOSED、`item_open_case` 移除；再登记生成新案 | `test_repair_before_takeover_rejected...`、`test_receipt...then_repair_restores_and_rerecall`、`test_open_case_blocks_duplicate_and_rerecall_after_repair`、`test_unknown_and_closed_case_repair_rules` |
+| 凭原凭据在任一试点柜换发；核对交回的是该借用当前应还且正在召回的编号 | `Locker.recall_replace` 柜号参数任意 A/B；核心校验 `presented==current_due`（持仓/台账）且存在 OPEN 案 | 主链路在 B 柜办理（原借 A）；`test_replacement_wrong_item_and_not_recalled` |
+| 交付同品类、该柜实有且可用实物；取走后仍能兑现全部有效预约；多个合格件取编号字典序最小 | `recall_replace_commit`：候选排序 + 逐候选 `solve_arrangement(全部 ACTIVE + 移除候选)`，首个可行即选（与 walkin 门同规则） | `test_happy_replacement_...`（三候选选 RP-B-1、保住长笛预约）、`TestPlanner`/walkin 既有保护用例 |
+| 无合格件时借用和实物状态维持原样；学生可另行普通归还 | 选择/可行性在单锁内先裁决后写入；失败返回 `RECALL_REPLACEMENT_UNAVAILABLE/CONFLICT`，无 WAL、无状态迁移 | `test_no_eligible_replacement_preserves_state_then_normal_return`、`test_no_same_category_stock_rejects_unavailable`；演示第 4 章第二节 |
+| 换发成功：故障件在该柜待检；原借用改为欠还新实物；不新增资格、不结清押金、不出退款回执 | 预约双件状态迁移；`ExchangeService.apply_recall_replacement` 改持仓指针+due_chain（保留 original/deal）；无 Verifier claim、无 Receipt、Payment 不参与；返回显式标志 | 主链路断言押金 HELD、`receipt is None`、WAL 仅 RECALL_REPLACE；`test_concurrent_replace...exactly_one_handover` |
+| 随后可持原凭据按当前欠还编号归还，仍只结算原借用一次退款；原领取和已成交互换历史保留 | 归还走既有 exchange 核对（当前 due）+回执（含 original_instrument_id/swap_deal_id）；Payment receipt 单次；查询历史汇总 BORROW/SWAP/RECALL_REPLACEMENT/RETURN | 主链路归还 F-N1 回执 original=F-R、退款一次、回执重放 RECEIPT_REPLAY、`used_receipt_count==1`；互换用例回执含原领+deal；学生视图 history 断言 |
+| 召回、开柜、互换交割、发车收货、换发、归还重叠时结果可按一致先后顺序解释 | 各后端锁+固定锁序（recall→reservation/exchange/locker）+线性化点；数据标记驱动跨服务阻断；并发测试 | `TestOrderingCrashAndBoundary` 并发 2 例；既有并发/交错套件全绿；`docs/RECALL.md` §9 |
+| 柜端已完成未送达发放处的开柜事实，重新核账后仍算已领，不因事后召回丢失或变成可领库存 | 召回去向以预约 OUT + 柜端 WAL BORROW 为兜底；`Locker.reconcile/flush_outbox` 补送；召回不改 OUT 态 | `test_offline_open_before_recall_counts_as_issued_after_reconcile` |
+| 服务/柜机重启、响应丢失后重送同一请求号相同内容得原结果；同号变更内容拒绝；补报旧动作不得覆盖后续交接/检修 | `IdempotencyStore`（recall requests.json + 柜端 recall_replace_requests.json）持久化；WAL 请求号恢复分支；Issuer event_id 去重、入库 return_event_id 去重、检修闭环单调 | `test_register_idempotent...`、主链路换发重放/冲突、`test_restart_services_and_replay_replacement`、`test_late_old_report_cannot_overwrite_repair_state`、服务入口幂等例 |
+| 提供可调用后端入口、办理示例和可复跑测试 | `RecallService.call` 9 个 op + `Locker.recall_replace` + Student 钱包；`run_recall_demo.py`（83 检查，含子进程测试）；`tests/test_recall.py`（31 例）；`docs/RECALL.md`；Makefile `recall-demo/test-recall` | `test_demo_script_exits_zero_and_prints_success`；`python3 run_tests.py` 162 例全绿；`python3 -I run_tests.py` 隔离全绿 |
 
 ## 安全说明与边界（诚实声明）
 
